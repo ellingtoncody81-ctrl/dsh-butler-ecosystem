@@ -1,0 +1,6 @@
+- insert:
+    - id: butler
+      name: '@local/dsh-butler'
+      config:
+        errorAlertThreshold: 3
+        deliveryIntervalMs: 3000
