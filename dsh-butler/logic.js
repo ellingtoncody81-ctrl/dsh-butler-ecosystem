@@ -174,6 +174,59 @@ export function butlerIdentityDecision({
 }
 
 /**
+ * Why a remote compaction must be refused before any work starts, or
+ * `undefined` when it may proceed.
+ *
+ * Compaction rewrites the durable history of ANOTHER session, so the checks run
+ * cheapest-first: a running agent cannot be compacted (the official
+ * `compactNow` requires an idle agent with no waking input, and silently
+ * interrupting someone's turn is never acceptable), and a session with no
+ * routed model has no request envelope to summarise or price the history with.
+ */
+export function compactRefusal({ sessionId, ownSessionId, status, hasRoute, hasCompactionService }) {
+  if (hasCompactionService === false) {
+    return 'the compaction service is unavailable in this deployment '
+      + '(mount a @deepseek-ai/dsh-compaction backend such as dsh-compaction-basic)'
+  }
+  if (!sessionId) return '`targetSessionId` must be a non-empty string'
+  if (ownSessionId !== undefined && sessionId === ownSessionId) {
+    return `refusing to compact ${sessionId}: it is the session issuing this call. `
+      + 'Compact the target from another session (for example the butler), or run /compact inside it.'
+  }
+  if (status === 'running') {
+    return `refusing to compact ${sessionId}: the session is RUNNING. Compaction needs an idle agent, `
+      + 'and interrupting a turn is never silent. Let it finish (or stop it deliberately), then retry.'
+  }
+  if (hasRoute === false) {
+    return `refusing to compact ${sessionId}: it has no routed model yet (provider/model unset), `
+      + 'so there is no request envelope to summarise the history with. Run one turn on it first.'
+  }
+  return undefined
+}
+
+/**
+ * Token comparison for one successful compaction.
+ *
+ * `beforeTokens`/`afterTokens` are the measured request pressure before and
+ * after; the summary node is already part of the "after" surface, so the delta
+ * includes its cost. A non-positive reduction is reported honestly
+ * (`reduced: false`) instead of being rounded up into a win.
+ */
+export function compactTokenDelta({ beforeTokens, afterTokens, shadowedTokens }) {
+  const before = Number.isFinite(beforeTokens) ? beforeTokens : 0
+  const after = Number.isFinite(afterTokens) ? afterTokens : 0
+  const delta = before - after
+  return {
+    beforeTokens: before,
+    afterTokens: after,
+    savedTokens: delta,
+    reduced: delta > 0,
+    ratio: before > 0 ? Math.round((delta / before) * 1000) / 1000 : 0,
+    shadowedTokens: Number.isFinite(shadowedTokens) ? shadowedTokens : 0,
+  }
+}
+
+/**
  * Decide whether a workspace may be deleted. Returns an error message when the
  * deletion must be refused, or undefined when it may proceed.
  *

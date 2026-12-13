@@ -82,7 +82,7 @@ butler_set_team { targetSessionId, enabled }
 
 只对**根会话**生效，子代理会被 Team service 以 `TEAM_LEAD_REQUIRED` 拒绝。
 
-### 6. 计划跨压缩持久化
+### 5. 计划跨压缩持久化
 
 plan-keeper 把计划存成**独立的工作区数据**，压缩后重新注入：
 
@@ -90,11 +90,27 @@ plan-keeper 把计划存成**独立的工作区数据**，压缩后重新注入�
 - **写权限闸门**：有 owner 的步骤只有 owner / lead / 管家能改
 - **进度可见**：`project_plan_read` 任何同工作区会话都能读
 
+### 6. 远程压缩会话上下文
+
+长会话上下文爆了怎么办？管家能直接压：
+
+```
+butler_compact { targetSessionId }
+```
+
+走官方 `ctx.compaction.compactNow`——和人工 `/compact` 是**同一个入口**。返回压缩前后的 token 实测值：
+
+```
+323,083 → 72,221 tokens (-250,862, 77.6% smaller)
+987 history item(s) replaced by one summary node
+```
+
+**冷会话也支持**：自动 resume → 压缩 → 释放，不需要用户先点开。
+运行中的会话会被拒绝（压缩需要空闲 agent，不静默中断）。目标可以是任意会话，唯独不能是自己。
+
 ---
 
-## 完整工具清单
-
-**dsh-butler（10 个）**
+**dsh-butler（11 个）**
 
 | 工具 | 一句话 |
 |---|---|
@@ -108,6 +124,7 @@ plan-keeper 把计划存成**独立的工作区数据**，压缩后重新注入�
 | `butler_restore_session` | 恢复归档会话 |
 | `butler_list_archived` | 列出归档会话 |
 | `butler_delete_workspace` | 删除工作区注册 |
+| `butler_compact` | 远程压缩指定会话的上下文 |
 
 **plan-keeper（5 个）**
 
@@ -188,3 +205,4 @@ plugin_manager install_bundle target=<仓库路径>/plan-keeper
 ## 许可
 
 [MIT](LICENSE) —— 随便用，商用也行，保留版权声明即可。
+

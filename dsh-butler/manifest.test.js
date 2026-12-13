@@ -39,7 +39,7 @@ test('the profile-facing entry no longer exposes butler_register', () => {
     'registration moved to the user-only /butler command')
   for (const tool of ['butler_report', 'butler_send', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
-    'butler_delete_workspace', 'butler_answer_question']) {
+    'butler_delete_workspace', 'butler_answer_question', 'butler_compact']) {
     assert.match(index, new RegExp(`name: '${tool}'`), `tool ${tool} present`)
   }
 })
@@ -51,7 +51,7 @@ test('guard covers every butler tool and the registration path', () => {
   const guard = index.slice(guardStart, guardStart + 900)
   for (const tool of ['butler_send', 'butler_report', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
-    'butler_delete_workspace', 'butler_answer_question']) {
+    'butler_delete_workspace', 'butler_answer_question', 'butler_compact']) {
     assert.match(guard, new RegExp(tool), `guard names ${tool}`)
   }
   assert.match(index, /name: 'butler',[\s\S]*?domain\.global\.set\(/, '/butler command registers directly')
@@ -237,4 +237,62 @@ test('butler_answer_question uses the official userQuestions service', () => {
   assert.match(body, /first to LIST the pending/, 'the description tells the caller to list before answering')
   assert.match(body, /must name EVERY question of that call exactly once/)
   assert.match(body, /separate them with/, "multi-question answers are delimited")
+})
+
+// Remote compaction must go through the official seam the human /compact command
+// uses (ctx.compaction.compactNow), never a hand-rolled log rewrite, and must be
+// measured so the user is told what actually changed.
+test('butler_compact uses the official compaction service and reports token deltas', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_compact'")
+  assert.ok(start > 0, 'compact tool present')
+  const body = index.slice(start, start + 9000)
+  assert.match(body, /ctx\.get\('compaction'\)/, 'resolves the official ctx.compaction service')
+  assert.match(body, /compaction\.compactNow\(agent, exec\.signal\)/, 'calls the official manual compaction entry')
+  assert.doesNotMatch(body, /session\.events\.(push|splice)|surfaceOp: 'replace'/, 'never rewrites the log by hand')
+  assert.match(body, /compactRefusal\(/, 'refusals come from the pure decision function')
+  assert.match(body, /tokenMeter/, 'prices the context with the official token meter')
+  assert.match(body, /compactTokenDelta\(/, 'before/after comparison is computed')
+  assert.match(body, /beforeTokens/)
+  assert.match(body, /afterTokens/)
+  assert.match(body, /savedTokens/)
+  assert.match(body, /shadowedItems/)
+  assert.match(body, /result === null \|\| result === undefined/, 'a null result is a no-op, not a failure')
+  assert.match(body, /requires an idle agent|active compaction/, 'a busy agent is refused with a clear reason')
+})
+
+// The compaction refusal policy is plain logic; the guard sections below only
+// prove the wiring.
+test('compactRefusal guards running agents, self-compaction and missing routes', async () => {
+  const { compactRefusal, compactTokenDelta } = await import('./logic.js')
+  assert.equal(compactRefusal({ sessionId: 's1', ownSessionId: 'b', status: 'idle', hasRoute: true }), undefined)
+  assert.match(
+    compactRefusal({ sessionId: 's1', ownSessionId: 'b', status: 'running', hasRoute: true }),
+    /RUNNING/,
+  )
+  assert.match(
+    compactRefusal({ sessionId: 'b', ownSessionId: 'b', status: 'idle', hasRoute: true }),
+    /issuing this call/,
+  )
+  assert.match(
+    compactRefusal({ sessionId: 's1', ownSessionId: 'b', status: 'idle', hasRoute: false }),
+    /no routed model/,
+  )
+  assert.match(
+    compactRefusal({ sessionId: 's1', ownSessionId: 'b', status: 'idle', hasRoute: true, hasCompactionService: false }),
+    /compaction service is unavailable/,
+  )
+  assert.match(compactRefusal({ sessionId: '', status: 'idle', hasRoute: true }), /non-empty string/)
+
+  const good = compactTokenDelta({ beforeTokens: 120000, afterTokens: 40000, shadowedTokens: 90000 })
+  assert.equal(good.savedTokens, 80000)
+  assert.equal(good.reduced, true)
+  assert.equal(good.shadowedTokens, 90000)
+  assert.ok(good.ratio > 0.6 && good.ratio < 0.7, `ratio ${good.ratio}`)
+
+  const grew = compactTokenDelta({ beforeTokens: 100, afterTokens: 150, shadowedTokens: 10 })
+  assert.equal(grew.reduced, false, 'a non-reduction is reported honestly')
+  assert.equal(grew.savedTokens, -50)
+
+  assert.equal(compactTokenDelta({ beforeTokens: NaN, afterTokens: undefined, shadowedTokens: null }).savedTokens, 0)
 })
