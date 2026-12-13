@@ -70,6 +70,63 @@ plan-keeper 把计划**存成独立的工作区数据**：
 - **CAS 并发控制**：两个会话同时改计划会有一方失败并重试，不会互相覆盖
 - **写入权限校验**：只有 owner、lead、管家能改，防止越权乱写
 
+### 5. 会话模型，可以指哪打哪
+
+这是很多 agent 框架没有的一层——**管家能看见并调整每个会话的模型**。
+
+```
+你："把 xashcs2 那个会话换成更强的模型"
+管家：butler_models → 看到所有会话当前 provider/model@effort
+      butler_set_model → 切换目标会话的模型路由
+```
+
+三个相关工具：
+
+| 工具 | 作用 |
+|---|---|
+| `butler_models` | 列出所有存活会话的 Agent 名、状态、工作区、**当前模型路由与推理强度** |
+| `butler_set_model` | 给指定会话切换 provider/model，可单独指定 reasoning effort |
+| `list_subagent_models` | 查询可用的 provider / model / effort 组合，切换前先确认合法 |
+
+典型用途：重活派给强模型、轻活切到便宜模型省钱、跑不动了临时换路由排查。
+
+### 6. 团队模式，一个开关切
+
+```
+butler_set_team { targetSessionId, enabled: true }
+```
+
+给某个根会话打开 Agent Teams，让它能建共享任务板、派子代理、管依赖。
+**作用范围仅限树根会话**，子代理自动继承；非根会话会被拒绝。
+
+---
+
+## 完整工具清单
+
+**dsh-butler（10 个）**
+
+| 工具 | 一句话 |
+|---|---|
+| `butler_report` | 全局进度：项目计划、存活会话、模型路由、健康标记、发件箱统计 |
+| `butler_send` | 给任意会话投递自包含简报（live 立即送达 / cold 等打开） |
+| `butler_models` | 观测所有会话的模型路由 |
+| `butler_set_model` | 切换指定会话的模型 |
+| `butler_set_team` | 开关团队模式 |
+| `butler_new_session` | 新建独立会话并自动登记工作区 |
+| `butler_archive_session` | 归档会话（运行中的会拒绝） |
+| `butler_restore_session` | 恢复归档会话 |
+| `butler_list_archived` | 列出所有归档会话 |
+| `butler_delete_workspace` | 删除工作区注册（目录与日志保留） |
+
+**plan-keeper（5 个）**
+
+| 工具 | 一句话 |
+|---|---|
+| `project_plan_write` | 创建工作区项目计划（整份替换，CAS 保护） |
+| `project_plan_read` | 读取完整计划与步骤笔记 |
+| `project_plan_update` | 按步更新（状态/笔记/owner/证据），带并发版本校验 |
+| `plan_write` / `plan_read` | 会话级计划的写入与读取 |
+
 ---
 
 ## 设计上最较真的三件事
