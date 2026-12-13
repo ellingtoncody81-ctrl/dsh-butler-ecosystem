@@ -18,6 +18,7 @@
 - `butler_restore_session`：**恢复归档会话** —— 回到**原工作区分组**、侧栏重新可见。走官方 `unarchiveSession()`。仅限登记管家。
 - `butler_list_archived`：列出已归档会话及其**所属工作区**。仅限登记管家。
   - 限制：官方 `archivedSessionIds` 只存 id，**不记录归档时间**；标题/prompt 也不在 registry 中，故列表只给 sessionId + 工作区。
+- `butler_compact`：**远程压缩任意会话的上下文** —— 调用官方 `ctx.compaction.compactNow()`（与人类 `/compact` **同一个入口**），把较早的一段历史替换成**一个摘要节点**（不删日志，可回放），随后用官方 `ctx.tokenMeter` 度量并返回**压缩前后 token 对比**（`beforeTokens` / `afterTokens` / `savedTokens` / `ratio` / `shadowedItems`）。仅限登记管家。**正在运行的会话会被拒绝**（压缩需要空闲 agent，绝不静默打断一轮）；目标是自己则拒绝；没有路由模型的会话拒绝；历史太短时返回 `compacted:false`（无事可做，不算失败）。冷会话会先 resume 加载（不跑轮次、不调模型），压缩后**只在仍由本次持有**时释放。
 - `/butler`：用户亲自输入即登记/接管管家并初始化；`/butler report`：请求全局汇报（仅管家会话的工具调用会被放行）。
 
 ## 使用方式（你只需要一个入口）

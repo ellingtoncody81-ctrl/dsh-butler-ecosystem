@@ -18,7 +18,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision } from './logic.js'
+import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -146,6 +146,9 @@ const BUTLER_ROLE_TEXT = [
   '  subagent list and are not independent conversations. Use subagent only for delegated subtasks the user does not need',
   '  to open separately. If butler_new_session is unavailable in your tool list, say so plainly — never claim you opened',
   '  an independent session when you actually spawned a subagent.',
+  '- Compact a session\'s history: butler_compact { targetSessionId } runs the official compaction entry on ANOTHER',
+  '  session and reports the token count before and after. It is refused while that session is RUNNING — never',
+  '  interrupt a turn to compact it; wait until it is idle.',
   '- After context compaction: re-anchor from butler_report and the project plans; never redo completed work.',
   '- You coordinate and verify; delegate implementation to leads and workers.',
 ].join('\n')
@@ -1168,6 +1171,157 @@ export async function apply(ctx, config) {
         return { sessionId, mode: 'answer', answered: continued !== false }
       },
     }))
+    const offCompact = ctx.tools.register(defineTool({
+      name: 'butler_compact',
+      description: 'Compact the conversation history of ANOTHER session through the official compaction service '
+        + '(ctx.compaction.compactNow — the same entry the human /compact command uses). Restricted to the registered '
+        + 'butler session. Nothing is deleted: the selected older span is replaced by ONE summary node, so the session '
+        + 'keeps a durable summary of that work and the next request is smaller. '
+        + 'Refused while the target is RUNNING (compaction needs an idle agent; interrupting a turn is never silent) and '
+        + 'refused for the calling session itself. Returns the measured token count BEFORE and AFTER, the tokens saved, '
+        + 'and how many history items were shadowed — report those numbers to the user instead of guessing.',
+      parameters: {
+        targetSessionId: {
+          type: 'string',
+          required: true,
+          description: 'Session id to compact (from butler_report). Must be idle, not the calling session.',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            sessionId: { type: 'string', required: true },
+            compacted: { type: 'boolean', required: true },
+            resumed: { type: 'boolean', required: true },
+            beforeTokens: { type: 'number' },
+            afterTokens: { type: 'number' },
+            savedTokens: { type: 'number' },
+            reduced: { type: 'boolean' },
+            ratio: { type: 'number' },
+            shadowedTokens: { type: 'number' },
+            shadowedItems: { type: 'number' },
+            summarySeq: { type: 'number' },
+            reason: { type: 'string' },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.compacted
+            ? `Compacted ${value.sessionId}`
+              + `${value.resumed ? ' (session was cold, resumed for the operation)' : ''}: `
+              + `${value.beforeTokens} → ${value.afterTokens} tokens `
+              + `(${value.savedTokens >= 0 ? '-' : '+'}${Math.abs(value.savedTokens)}, `
+              + `${Math.round((value.ratio || 0) * 1000) / 10}% smaller), `
+              + `${value.shadowedItems} history item(s) (~${value.shadowedTokens} tokens) replaced by one summary node.`
+              + (value.reduced ? '' : ' NOTE: the measured request pressure did not shrink — tell the user that.')
+            : `Nothing compacted on ${value.sessionId}: ${value.reason || 'no safe compactable range'}`
+              + (value.beforeTokens === undefined ? '' : ` (${value.beforeTokens} tokens).`),
+        }],
+      },
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const targetSessionId = String(args.targetSessionId || '').trim()
+        if (!targetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const compaction = ctx.get('compaction')
+        const ownSessionId = exec.agent === undefined ? undefined : exec.agent.session.id
+        // Resolve the target: prefer a live agent, otherwise resume (load only —
+        // no turn, no model call) and release it afterwards unless something else
+        // already held it.
+        let agent = ctx.agents.get(targetSessionId)
+        let resumedHandle
+        let resumed = false
+        if (agent === undefined) {
+          if (compaction === undefined) {
+            const refusal = compactRefusal({ sessionId: targetSessionId, ownSessionId, hasCompactionService: false })
+            throw new Error(refusal)
+          }
+          resumedHandle = await ctx.agents.resume({ resumeSessionId: targetSessionId, signal: exec.signal })
+          agent = resumedHandle.agent
+          resumed = true
+        }
+        try {
+          const routed = agent.session.requestHeader()?.config
+          const refusal = compactRefusal({
+            sessionId: targetSessionId,
+            ownSessionId,
+            // A resumed handle is idle by construction; a live one reports its own status.
+            status: resumed ? 'idle' : agent.status,
+            hasRoute: routed !== undefined && routed.provider !== undefined && routed.model !== undefined
+              && String(routed.provider).length > 0 && String(routed.model).length > 0,
+            hasCompactionService: compaction !== undefined,
+          })
+          if (refusal !== undefined) throw new Error(refusal)
+          const meter = ctx.get('tokenMeter')
+          const measureNow = () => {
+            try {
+              return meter === undefined ? undefined : Number(meter.measure(agent.session).totalTokens)
+            } catch (error) {
+              ctx.logger.warn('butler: could not measure tokens for %s: %o', targetSessionId, error)
+              return undefined
+            }
+          }
+          const beforeTokens = measureNow()
+          // The official manual entry: it starts an idle maintenance task, writes
+          // a durable compaction/start lock, appends ONE summary node in place of
+          // the selected span, and flushes the session. It returns null when no
+          // safe useful range exists — that is a no-op, not a failure.
+          let result
+          try {
+            result = await compaction.compactNow(agent, exec.signal)
+          } catch (error) {
+            const code = error && error.code !== undefined ? String(error.code) : ''
+            const message = String(error && error.message || error)
+            if (code === 'busy' || /requires an idle agent|active compaction/i.test(message)) {
+              throw new Error(`refusing to compact ${targetSessionId}: the session is not idle `
+                + `(${message}). Let it finish, then retry.`)
+            }
+            if (code === 'cancelled' || exec.signal.aborted) {
+              throw new Error(`compaction of ${targetSessionId} was cancelled; nothing was left half-written.`)
+            }
+            throw new Error(`compaction of ${targetSessionId} failed (${code || 'error'}): ${message}`)
+          }
+          if (result === null || result === undefined) {
+            return {
+              sessionId: targetSessionId,
+              compacted: false,
+              resumed,
+              reason: 'no safe compactable range yet (history is too short for a useful summary)',
+              ...(beforeTokens === undefined ? {} : { beforeTokens }),
+            }
+          }
+          const afterTokens = measureNow()
+          const delta = compactTokenDelta({
+            beforeTokens: beforeTokens === undefined ? 0 : beforeTokens,
+            afterTokens: afterTokens === undefined ? 0 : afterTokens,
+            shadowedTokens: result.shadowedTokenCount,
+          })
+          return {
+            sessionId: targetSessionId,
+            compacted: true,
+            resumed,
+            ...(beforeTokens === undefined ? {} : { beforeTokens: delta.beforeTokens }),
+            ...(afterTokens === undefined ? {} : { afterTokens: delta.afterTokens }),
+            ...(beforeTokens === undefined || afterTokens === undefined ? {} : {
+              savedTokens: delta.savedTokens,
+              reduced: delta.reduced,
+              ratio: delta.ratio,
+            }),
+            shadowedTokens: delta.shadowedTokens,
+            shadowedItems: Array.isArray(result.shadowedSeqs) ? result.shadowedSeqs.length : 0,
+            ...(typeof result.summarySeq === 'number' ? { summarySeq: result.summarySeq } : {}),
+          }
+        } finally {
+          // Only release a handle this tool opened. A session the butler warmed
+          // earlier (or the user has open) must stay live and visible.
+          if (resumedHandle !== undefined && ctx.agents.get(targetSessionId) === agent) {
+            await resumedHandle.dispose().catch(error =>
+              ctx.logger.warn('butler: could not release resumed session %s: %o', targetSessionId, error))
+          }
+        }
+      },
+    }))
     return () => {
       offReport()
       offSend()
@@ -1180,6 +1334,7 @@ export async function apply(ctx, config) {
       offListArchived()
       offDeleteWorkspace()
       offAnswerQuestion()
+      offCompact()
     }
   })
 
@@ -1196,7 +1351,8 @@ export async function apply(ctx, config) {
       && exec.name !== 'butler_models' && exec.name !== 'butler_set_model'
       && exec.name !== 'butler_set_team' && exec.name !== 'butler_new_session'
       && exec.name !== 'butler_archive_session' && exec.name !== 'butler_restore_session'
-      && exec.name !== 'butler_list_archived' && exec.name !== 'butler_delete_workspace' && exec.name !== 'butler_answer_question') return undefined
+      && exec.name !== 'butler_list_archived' && exec.name !== 'butler_delete_workspace' && exec.name !== 'butler_answer_question'
+      && exec.name !== 'butler_compact') return undefined
     if (!exec.agent) return 'butler tools require an owning agent session'
     const registry = domain.global.get()
     const caller = exec.agent
