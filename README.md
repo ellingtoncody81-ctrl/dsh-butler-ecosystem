@@ -110,7 +110,7 @@ butler_compact { targetSessionId }
 
 ---
 
-**dsh-butler（11 个）**
+**dsh-butler（12 个）**
 
 | 工具 | 一句话 |
 |---|---|
@@ -125,6 +125,7 @@ butler_compact { targetSessionId }
 | `butler_list_archived` | 列出归档会话 |
 | `butler_delete_workspace` | 删除工作区注册 |
 | `butler_compact` | 远程压缩指定会话的上下文 |
+| `butler_answer_question` | 代答目标会话的提问卡（信息不足时） |
 
 **plan-keeper（5 个）**
 
@@ -205,4 +206,6 @@ plugin_manager install_bundle target=<仓库路径>/plan-keeper
 ## 许可
 
 [MIT](LICENSE) —— 随便用，商用也行，保留版权声明即可。
+
+
 
