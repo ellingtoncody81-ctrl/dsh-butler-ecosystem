@@ -18,7 +18,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue } from './logic.js'
+import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -74,6 +74,10 @@ const healthRecordSchema = zod.object({
 const registrySchema = zod.object({
   butlerSessionId: zod.string(),
   registeredAt: zod.number(),
+  /** Previous butler session id when identity followed a fork/rewind. */
+  migratedFrom: zod.string().optional(),
+  /** When that migration happened. */
+  migratedAt: zod.number().optional(),
 })
 
 /** Durable registry (global slot), message outbox, and persisted health.
@@ -157,6 +161,15 @@ export async function apply(ctx, config) {
   ctx.effect(() => () => domain.close())
   const outbox = domain.table('outbox')
   const healthTable = domain.table('health')
+
+  // Cold-target waking: a resumed session is kept live so it stays visible in
+  // the sidebar and can be opened at any time. Resuming loads the session but
+  // starts NO turn and makes NO model call, so waking is side-effect free apart
+  // from memory. The handle is retained for the life of the plugin (released on
+  // unload) instead of being disposed after a short window: an auto-release made
+  // the session reappear and then vanish from the sidebar, which the user
+  // reported as broken behaviour.
+  const warmed = new Map()
 
   // Per-session health, persisted so restarts keep error counts and stall baselines.
   const health = new Map()
@@ -282,6 +295,11 @@ export async function apply(ctx, config) {
         const registry = domain.global.get()
         lines.push(registry.butlerSessionId
           ? `Butler session: ${registry.butlerSessionId} (registered ${registry.registeredAt ? new Date(registry.registeredAt).toISOString() : 'unknown'})`
+            + (registry.migratedFrom
+              ? `\nNote: butler identity MIGRATED from ${registry.migratedFrom} at `
+                + `${registry.migratedAt ? new Date(registry.migratedAt).toISOString() : 'unknown'} `
+                + '(the previous session was replaced by a fork/rewind).'
+              : '')
           : 'Butler: not registered yet (the user runs /butler in the intended session).')
 
         // Workspace project plans, read from plan-keeper's open domain.
@@ -688,7 +706,15 @@ export async function apply(ctx, config) {
         },
         firstMessage: {
           type: 'string',
-          description: 'Optional opening user message to deliver after creation (via the durable outbox). Omit to create an empty session for the user to start.',
+          description: 'Optional opening message text. It is NOT delivered automatically: the new session is created '
+            + 'EMPTY and idle, because steering a brand-new session can raise a UI prompt the user must answer by hand. '
+            + 'Send the text afterwards with butler_send once you are ready for that session to run, and tell the user '
+            + 'what you left unsent.',
+        },
+        deliverFirstMessage: {
+          type: 'boolean',
+          description: 'Explicitly deliver firstMessage now via the outbox. Only set this when the user asked for the '
+            + 'new session to start working immediately and accepts that it may require attention.',
         },
       },
       output: {
@@ -701,6 +727,7 @@ export async function apply(ctx, config) {
             workspaceTitle: { type: 'string' },
             agentPreset: { type: 'string' },
             messageId: { type: 'string' },
+            undelivered: { type: 'boolean' },
           },
         },
         render: (_args, value) => [{
@@ -708,7 +735,11 @@ export async function apply(ctx, config) {
           text: `Created independent session ${value.sessionId} in ${value.cwd}`
             + (value.workspaceTitle ? ` (workspace "${value.workspaceTitle}", attached so it shows in the sidebar)` : '')
             + (value.agentPreset ? ` (preset ${value.agentPreset})` : '')
-            + (value.messageId ? `; opening message queued (#${value.messageId.slice(0, 8)}).` : '; session is empty.'),
+            + (value.messageId
+              ? `; opening message queued (#${value.messageId.slice(0, 8)}).`
+              : value.undelivered
+                ? '; session is EMPTY — the firstMessage was not delivered. Use butler_send when the session should run.'
+                : '; session is empty.'),
         }],
       },
       isConcurrencySafe: () => false,
@@ -744,8 +775,12 @@ export async function apply(ctx, config) {
         // Attach AFTER creation so the session lands in the sidebar grouping.
         if (workspace !== undefined) await workspace.attachSession(created.sessionId)
         const sessionId = created.sessionId
+        // Deliver the opening message ONLY when explicitly requested: steering
+        // a brand-new session immediately can raise a UI prompt (the reported
+        // defect: a dialog appeared on the user's desktop). Default is empty.
         let messageId
-        if (args.firstMessage !== undefined && args.firstMessage.trim()) {
+        if (args.deliverFirstMessage === true
+          && args.firstMessage !== undefined && args.firstMessage.trim()) {
           messageId = randomUUID()
           await outbox.put(messageId, {
             id: messageId,
@@ -756,7 +791,7 @@ export async function apply(ctx, config) {
             createdAt: Date.now(),
             status: 'pending',
             attempts: 0,
-          })
+          }).catch(error => ctx.logger.warn('butler: could not queue opening message: %o', error))
         }
         return {
           sessionId,
@@ -764,6 +799,8 @@ export async function apply(ctx, config) {
           ...(workspaceTitle === undefined ? {} : { workspaceTitle }),
           ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }),
           ...(messageId === undefined ? {} : { messageId }),
+          ...(args.firstMessage !== undefined && args.firstMessage.trim() && messageId === undefined
+            ? { undelivered: true } : {}),
         }
       },
     }))
@@ -980,6 +1017,157 @@ export async function apply(ctx, config) {
         }
       },
     }))
+    const offAnswerQuestion = ctx.tools.register(defineTool({
+      name: 'butler_answer_question',
+      description: 'Answer a pending ask_user_question card that a dispatched session is waiting on, so automation does '
+        + 'not stall on a manual click. Restricted to the registered butler session. Uses the official userQuestions '
+        + 'service; never fabricates a reply. Call butler_answer_question WITHOUT `answer` first to LIST the pending '
+        + 'questions (their callId, question ids, and option labels), then call it again with `answer` to settle them. '
+        + 'The answer must name EVERY question of that call exactly once. Answering consumes a user-authority action on '
+        + 'the caller\'s behalf, so tell the user what you answered.',
+      parameters: {
+        targetSessionId: {
+          type: 'string',
+          required: true,
+          description: 'Session id whose pending question should be answered (from butler_report).',
+        },
+        answer: {
+          type: 'string',
+          description: 'Omit to list pending questions. When answering, provide one selected option label or free text '
+            + 'per question, separated by "; " in the same order the listing returned them. For a single question, '
+            + 'just give the label or text.',
+        },
+        callId: {
+          type: 'string',
+          description: 'Optional: answer this specific call when several are pending (from the listing).',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            sessionId: { type: 'string', required: true },
+            mode: { type: 'string', required: true },
+            answered: { type: 'boolean' },
+            pending: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  callId: { type: 'string', required: true },
+                  questions: { type: 'string', required: true },
+                },
+              },
+            },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.mode === 'list'
+            ? (value.pending && value.pending.length > 0
+              ? `${value.pending.length} pending question call(s) on ${value.sessionId}:\n`
+                + value.pending.map(p => `- callId ${p.callId}: ${p.questions}`).join('\n')
+              : `No pending questions on ${value.sessionId}.`)
+            : (value.answered
+              ? `Answered the pending question on ${value.sessionId}.`
+              : `No pending question matched on ${value.sessionId}.`),
+        }],
+      },
+      isConcurrencySafe: () => false,
+      async execute(args) {
+        const sessionId = args.targetSessionId.trim()
+        if (!sessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const service = ctx.get('userQuestions')
+        if (service === undefined) {
+          throw new Error('the userQuestions service is unavailable; cannot answer question cards in this deployment')
+        }
+        const agent = ctx.agents.get(sessionId)
+        if (agent === undefined) throw new Error(`session ${sessionId} is not live; wake it first with butler_send`)
+        // Pending questions are read from TWO sources, because neither alone is
+// complete:
+        //
+        // 1. The userQuestions projection. It is nested ({ questions: { active } })
+        //    and only promotes a call to state 'continued' after that call has
+        //    been answered — a call still WAITING for a human stays 'open'. Only
+        //    'continued' entries are answerable.
+        // 2. The live session log. While a card waits, no `tool/result` exists
+        //    for the ask_user_question call, so the projection may not list it at
+        //    all. An unmatched `tool/call` for ask_user_question is exactly the
+        //    visible-but-unanswerable card the user sees.
+        const byCall = new Map()
+        try {
+          const state = ctx.sessionProjections?.stateOf?.(agent.session, 'userQuestions')
+          const buckets = state !== undefined && state.questions !== undefined ? state.questions : state
+          for (const item of (buckets?.active || [])) {
+            if (item.state !== 'continued') continue
+            byCall.set(String(item.callId), item)
+          }
+        } catch (error) {
+          ctx.logger.warn('butler: could not read userQuestions projection for %s: %o', sessionId, error)
+        }
+        try {
+          const answered = new Set()
+          const asked = new Map()
+          for (const event of agent.session.events || []) {
+            const data = event.data
+            if (event.type === 'tool/call' && data?.name === 'ask_user_question') {
+              asked.set(String(data.callId), data.arguments)
+            } else if (event.type === 'tool/result') {
+              const callId = data?.message?.toolCallId
+              if (callId !== undefined) answered.add(String(callId))
+            } else if (event.type === 'user/message' && data?.source?.kind === 'user-question-reply') {
+              answered.add(String(data.source.callId))
+            }
+          }
+          for (const [callId, rawArgs] of asked) {
+            if (answered.has(callId) || byCall.has(callId)) continue
+            let parsed
+            try {
+              parsed = typeof rawArgs === 'string' ? JSON.parse(rawArgs) : rawArgs
+            } catch {
+              continue
+            }
+            const questions = Array.isArray(parsed?.questions) ? parsed.questions : []
+            if (questions.length === 0) continue
+            byCall.set(callId, { callId, questions, state: 'awaiting-human' })
+          }
+        } catch (error) {
+          ctx.logger.warn('butler: could not scan session log for pending questions %s: %o', sessionId, error)
+        }
+        const listed = [...byCall.values()].map(item => ({
+          callId: String(item.callId),
+          questions: (item.questions || []).map(q => `${String(q.id)}: ${String(q.header || q.question || '')}`).join(' | '),
+          raw: item,
+        }))
+        if (args.answer === undefined) {
+          return {
+            sessionId,
+            mode: 'list',
+            pending: listed.map(item => ({ callId: item.callId, questions: item.questions })),
+          }
+        }
+        const chosen = args.callId !== undefined
+          ? listed.filter(item => item.callId === args.callId.trim())
+          : listed.slice(0, 1)
+        if (chosen.length === 0) {
+          throw new Error(`no pending question on ${sessionId}`
+            + (args.callId !== undefined ? ` with callId ${args.callId}` : '')
+            + '; call butler_answer_question without `answer` to list them')
+        }
+        const target = chosen[0]
+        const parts = args.answer.split(';').map(part => part.trim()).filter(Boolean)
+        const items = target.raw.questions || []
+        if (parts.length !== items.length) {
+          throw new Error(`this question call has ${items.length} item(s); the answer must name each exactly once `
+            + `(separate them with "; "). Pending: ${target.questions}`)
+        }
+        const answers = items.map((item, index) => ({ id: String(item.id), value: parts[index] }))
+        const continued = service.answer(agent, target.callId, { answers })
+        return { sessionId, mode: 'answer', answered: continued !== false }
+      },
+    }))
     return () => {
       offReport()
       offSend()
@@ -991,26 +1179,50 @@ export async function apply(ctx, config) {
       offRestore()
       offListArchived()
       offDeleteWorkspace()
+      offAnswerQuestion()
     }
   })
 
   // Monotonic authority guard: global coordination tools belong to the
   // registered butler session only. Registration itself is user-authority
   // (/butler command); the tool cannot seize an existing registration.
+  // Identity follows a session fork: an edit/rewind creates a NEW session id
+  // with no parentSession lineage, so a strict equality check would disable
+  // the butler forever. The migration is narrow (same cwd, created after
+  // registration, root session only) and is persisted immediately.
+  const migratedNote = new Map()
   ctx.effect(() => ctx.tools.guard((exec) => {
     if (exec.name !== 'butler_send' && exec.name !== 'butler_report'
       && exec.name !== 'butler_models' && exec.name !== 'butler_set_model'
       && exec.name !== 'butler_set_team' && exec.name !== 'butler_new_session'
       && exec.name !== 'butler_archive_session' && exec.name !== 'butler_restore_session'
-      && exec.name !== 'butler_list_archived' && exec.name !== 'butler_delete_workspace') return undefined
+      && exec.name !== 'butler_list_archived' && exec.name !== 'butler_delete_workspace' && exec.name !== 'butler_answer_question') return undefined
     if (!exec.agent) return 'butler tools require an owning agent session'
     const registry = domain.global.get()
-    if (!registry.butlerSessionId) {
-      return 'no butler is registered yet; the user initializes one with /butler in the intended session'
+    const caller = exec.agent
+    const registeredAgent = registry.butlerSessionId ? ctx.agents.get(registry.butlerSessionId) : undefined
+    const decision = butlerIdentityDecision({
+      callerSessionId: caller.session.id,
+      callerCwd: cwdOf(caller.session),
+      callerCreatedAt: caller.session.header.createdAt,
+      callerIsRoot: ctx.subagents.rootOf(caller) === caller,
+      registeredSessionId: registry.butlerSessionId,
+      registeredCwd: registeredAgent === undefined ? undefined : cwdOf(registeredAgent.session),
+      registeredAt: registry.registeredAt,
+    })
+    if (decision.action === 'migrate') {
+      // Persist the new identity so it survives a restart, and remember to
+      // tell the user on this session's next butler tool result.
+      void domain.global.set({
+        butlerSessionId: caller.session.id,
+        registeredAt: registry.registeredAt,
+        migratedFrom: registry.butlerSessionId,
+        migratedAt: Date.now(),
+      }).catch(error => ctx.logger.warn('butler: identity migration failed to persist: %o', error))
+      migratedNote.set(caller.session.id, registry.butlerSessionId)
+      return undefined
     }
-    if (exec.agent.session.id !== registry.butlerSessionId) {
-      return 'butler tools are restricted to the registered butler session'
-    }
+    if (decision.action === 'deny') return decision.reason
     return undefined
   }))
 
@@ -1110,7 +1322,23 @@ export async function apply(ctx, config) {
         continue
       }
       const target = ctx.agents.get(message.targetSessionId)
-      if (!target) continue
+      if (!target) {
+        // Cold target: resuming only LOADS the session (no turn starts, no
+        // model call), so the brief can be delivered without the user first
+        // opening the session by hand. The handle is retained so the session
+        // stays live and visible in the sidebar until the plugin unloads.
+        if (message.status === 'pending') {
+          try {
+            const handle = await ctx.agents.resume({ resumeSessionId: message.targetSessionId })
+            warmed.set(message.targetSessionId, handle)
+            continue // deliver on the next pass, now that the target is live
+          } catch (error) {
+            ctx.logger.warn('butler: could not resume cold target %s: %o', message.targetSessionId, error)
+            continue
+          }
+        }
+        continue
+      }
       const label = message.kind === 'alert' ? 'Butler alert' : 'Butler brief'
       const prefix = `[${label} #${message.id.slice(0, 8)}] `
       // Arm the watch BEFORE steering: a fast target can finish its turn and
@@ -1186,6 +1414,17 @@ export async function apply(ctx, config) {
       ctx.logger.warn('butler: delivery pass failed: %o', error)
     })
   }, config.deliveryIntervalMs))
+
+  // Warmed-session lifecycle: the handles are retained so those sessions stay
+  // live and visible in the sidebar. Release them when this plugin unloads so
+  // the agents are not orphaned.
+  ctx.effect(() => () => {
+    for (const [sessionId, handle] of warmed) {
+      warmed.delete(sessionId)
+      void handle.dispose().catch(error =>
+        ctx.logger.warn('butler: could not release warmed session %s: %o', sessionId, error))
+    }
+  })
 
   // Butler role section lifecycle.
   ctx.effect(() => {

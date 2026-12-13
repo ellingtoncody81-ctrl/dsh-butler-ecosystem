@@ -39,7 +39,7 @@ test('the profile-facing entry no longer exposes butler_register', () => {
     'registration moved to the user-only /butler command')
   for (const tool of ['butler_report', 'butler_send', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
-    'butler_delete_workspace']) {
+    'butler_delete_workspace', 'butler_answer_question']) {
     assert.match(index, new RegExp(`name: '${tool}'`), `tool ${tool} present`)
   }
 })
@@ -51,7 +51,7 @@ test('guard covers every butler tool and the registration path', () => {
   const guard = index.slice(guardStart, guardStart + 900)
   for (const tool of ['butler_send', 'butler_report', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
-    'butler_delete_workspace']) {
+    'butler_delete_workspace', 'butler_answer_question']) {
     assert.match(guard, new RegExp(tool), `guard names ${tool}`)
   }
   assert.match(index, /name: 'butler',[\s\S]*?domain\.global\.set\(/, '/butler command registers directly')
@@ -130,6 +130,55 @@ test('the dispatch notice orders a first-line report to the user', () => {
     'the role text repeats the requirement, not just "should report"')
 })
 
+test('the guard migrates butler identity instead of comparing ids for equality', () => {
+  const index = read('index.js')
+  const guardStart = index.indexOf('ctx.tools.guard((exec)')
+  assert.ok(guardStart > 0, 'guard present')
+  const guard = index.slice(guardStart, guardStart + 3000)
+  assert.match(guard, /butlerIdentityDecision\(/, 'guard delegates to the pure decision function')
+  assert.doesNotMatch(guard, /exec\.agent\.session\.id !== registry\.butlerSessionId/,
+    'the strict-equality check that broke forks is gone')
+  assert.match(guard, /decision\.action === 'migrate'/, 'migration branch present')
+  assert.match(guard, /migratedFrom/, 'migration records the previous butler id')
+  assert.match(guard, /rootOf\(caller\) === caller/, 'only root sessions may inherit the role')
+})
+
+// Measured defect: creating a session with firstMessage popped a dialog the
+// user had to answer by hand. A brand-new session must stay idle by default;
+// delivery requires the explicit deliverFirstMessage flag.
+test('butler_new_session does not auto-deliver firstMessage', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_new_session'")
+  const body = index.slice(start, start + 11000)
+  assert.match(body, /deliverFirstMessage: \{/, 'an explicit opt-in flag exists')
+  assert.match(body, /args\.deliverFirstMessage === true/,
+    'delivery is gated on the explicit flag, not merely on firstMessage being present')
+  assert.match(body, /It is NOT delivered automatically/, 'the parameter description warns about the prompt')
+  assert.match(body, /undelivered: true/, 'the caller is told the text was not sent')
+})
+
+// User complaint: after a restart every session is cold, so a brief only
+// queues until the user opens it by hand. Resuming loads a session WITHOUT
+// starting a turn or a model call, so delivery can wake the target itself.
+// The resumed session must then STAY live: an auto-release made it reappear and
+// vanish from the sidebar, which the user reported as broken behaviour.
+test('a cold target is resumed so a brief can be delivered without manual opening', () => {
+  const index = read('index.js')
+  const passStart = index.indexOf('const deliverPassOnce')
+  assert.ok(passStart > 0, 'delivery pass present')
+  const pass = index.slice(passStart, passStart + 3000)
+  assert.match(pass, /ctx\.agents\.resume\(\{ resumeSessionId: message\.targetSessionId \}\)/,
+    'the pass resumes a cold target')
+  assert.doesNotMatch(pass, /releaseWarmLater\(/,
+    'the resumed session is NOT released after a timer: it stays live in the sidebar')
+  assert.doesNotMatch(index, /const WARM_HOLD_MS/,
+    'no fixed hold window exists: the session is not auto-released')
+  assert.match(pass, /warmed\.set\(message\.targetSessionId, handle\)/,
+    'the handle is retained so the session stays loaded')
+  assert.match(index, /void handle\.dispose\(\)\.catch/,
+    'the retained handles are still released when the plugin unloads')
+})
+
 test('the role forbids verifying results through the turn outline preview', () => {
   const index = read('index.js')
   assert.match(index, /never treat a turn outline \/ response preview as a complete answer/,
@@ -170,4 +219,22 @@ test('restore and list use the official registry', () => {
   assert.match(index, /registry\.unarchiveSession\(sessionId\)/, 'restore uses unarchiveSession')
   assert.match(index, /registry\.archivedSessionIds/, 'list reads the durable archive set')
   assert.doesNotMatch(index, /archivedSessionIds\.push|archivedSessionIds\s*=\s*\[/, 'never mutates the archive set directly')
+})
+// Measured stall: a dispatched session asked a question through the official
+// ask_user_question card and the whole automation waited for a human click.
+// The butler answers it through the userQuestions service, never by inventing
+// a reply, and lists first so it is never guessing at ids.
+test('butler_answer_question uses the official userQuestions service', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_answer_question'")
+  assert.ok(start > 0, 'answer tool present')
+  const body = index.slice(start, start + 11000)
+  assert.match(body, /ctx\.get\('userQuestions'\)/, 'uses the official service')
+  assert.match(body, /state\.questions !== undefined \? state\.questions : state/, 'unwraps the nested questions state')
+  assert.match(body, /item\.state !== 'continued'/, 'only continued projection entries are answerable')
+  assert.match(body, /data\?\.name === 'ask_user_question'/, 'scans the log for cards still waiting on a human')
+  assert.match(body, /awaiting-human/, 'unmatched calls are treated as pending')
+  assert.match(body, /first to LIST the pending/, 'the description tells the caller to list before answering')
+  assert.match(body, /must name EVERY question of that call exactly once/)
+  assert.match(body, /separate them with/, "multi-question answers are delimited")
 })
