@@ -121,6 +121,59 @@ export function stallNoticeDue(entry, registryButlerId, now, stallMinutes) {
 }
 
 /**
+ * Decide whether a caller may use butler tools, including identity MIGRATION
+ * across a session fork.
+ *
+ * A message-rewind fork produces a NEW session id with no `parentSession`
+ * lineage (the controller's fork path never records one), so a strict equality
+ * check permanently disables the butler after any edit/rewind. The migration
+ * rule below is deliberately narrow to avoid widening the authority:
+ *
+ *   'allow'     — the caller IS the registered butler;
+ *   'migrate'   — the caller shares the registered butler's cwd, was created
+ *                 AFTER it was registered, and is a ROOT session (a rewound
+ *                 continuation of the same working conversation);
+ *   'deny'      — everything else, including subagents and other sessions.
+ *
+ * An empty registry never migrates: only the user's /butler may create the
+ * role from nothing.
+ * @returns the decision plus a reason for denial.
+ */
+export function butlerIdentityDecision({
+  callerSessionId,
+  callerCwd,
+  callerCreatedAt,
+  callerIsRoot,
+  registeredSessionId,
+  registeredCwd,
+  registeredAt,
+}) {
+  if (!registeredSessionId) {
+    return { action: 'deny', reason: 'no butler is registered yet; the user initializes one with /butler in the intended session' }
+  }
+  if (callerSessionId === registeredSessionId) return { action: 'allow' }
+  // Migration is only for a forked continuation of the SAME conversation:
+  // same workspace directory, created after registration, and a root session
+  // (subagents inherit their root and must never seize the role).
+  if (callerIsRoot !== true) {
+    return { action: 'deny', reason: 'butler tools are restricted to the registered butler session' }
+  }
+  if (typeof callerCwd !== 'string' || callerCwd.length === 0
+    || typeof registeredCwd !== 'string' || registeredCwd.length === 0
+    || callerCwd !== registeredCwd) {
+    return { action: 'deny', reason: 'butler tools are restricted to the registered butler session' }
+  }
+  if (typeof callerCreatedAt !== 'number' || typeof registeredAt !== 'number'
+    || !(callerCreatedAt > registeredAt)) {
+    return { action: 'deny', reason: 'butler tools are restricted to the registered butler session' }
+  }
+  return {
+    action: 'migrate',
+    reason: 'the registered butler session was replaced (session fork/rewind); butler identity migrated to this session',
+  }
+}
+
+/**
  * Decide whether a workspace may be deleted. Returns an error message when the
  * deletion must be refused, or undefined when it may proceed.
  *

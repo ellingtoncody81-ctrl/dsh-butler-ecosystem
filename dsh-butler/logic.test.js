@@ -8,7 +8,7 @@ import {
   truncate, countStatuses, formatRoute,
   shouldPruneHealth, shouldPruneDelivered, deliveryDecision,
   observeStatus, runningTimeOf, stallDue, observeTurnStopping, stallNoticeDue,
-  workspaceDeleteProblem,
+  workspaceDeleteProblem, butlerIdentityDecision,
 } from './logic.js'
 
 const MIN = 60000
@@ -235,4 +235,51 @@ test('workspaceDeleteProblem still refuses the own workspace even with force', (
   })
   assert.match(problem, /current session is running in this workspace/,
     'force overrides the session check, never the in-use check')
+})
+
+// Measured defect: editing/rewinding a butler conversation forks the Session,
+// producing a NEW id with no parentSession lineage. A strict equality check
+// then denied every butler_* tool forever, and the user had to re-run /butler.
+const REG = {
+  registeredSessionId: 'session-old',
+  registeredCwd: 'C:\\ws',
+  registeredAt: 1_000_000,
+}
+const forkedCaller = {
+  callerSessionId: 'session-fork',
+  callerCwd: 'C:\\ws',
+  callerCreatedAt: 1_500_000,
+  callerIsRoot: true,
+}
+
+test('butlerIdentityDecision allows the registered butler itself', () => {
+  const decision = butlerIdentityDecision({
+    ...REG, callerSessionId: 'session-old', callerCwd: 'C:\\ws', callerCreatedAt: 1, callerIsRoot: true,
+  })
+  assert.equal(decision.action, 'allow')
+})
+
+test('butlerIdentityDecision migrates identity across a fork', () => {
+  const decision = butlerIdentityDecision({ ...REG, ...forkedCaller })
+  assert.equal(decision.action, 'migrate', 'a later root session in the same cwd inherits the role')
+  assert.match(decision.reason, /migrated/)
+})
+
+test('butlerIdentityDecision never grants the role from nothing', () => {
+  const decision = butlerIdentityDecision({
+    ...forkedCaller, registeredSessionId: '', registeredCwd: undefined, registeredAt: 0,
+  })
+  assert.equal(decision.action, 'deny', 'only the user /butler may create the role')
+  assert.match(decision.reason, /no butler is registered yet/)
+})
+
+test('butlerIdentityDecision denies subagents, other cwds, and older sessions', () => {
+  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerIsRoot: false }).action, 'deny',
+    'a subagent must never seize the role')
+  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerCwd: 'C:\\other' }).action, 'deny',
+    'a different workspace is not a continuation')
+  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerCreatedAt: 500_000 }).action, 'deny',
+    'a session older than the registration is not a fork of it')
+  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerCreatedAt: undefined }).action, 'deny',
+    'unknown creation time never migrates')
 })
