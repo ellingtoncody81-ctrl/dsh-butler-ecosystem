@@ -133,4 +133,4 @@ plugin_manager install_bundle target=<仓库路径>/plan-keeper
 
 ## 许可
 
-自行添加 LICENSE 文件后再公开分发。
+[MIT](LICENSE) —— 随便用，商用也行，保留版权声明即可。
