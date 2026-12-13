@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "超级管家",
+    "description": "超级管家是用户的唯一入口：开一个专门会话输入 /butler 后，用户只跟管家对话。管家自己建项目计划、直接调度（butler_new_session 开独立新会话、subagent 派子代理、butler_send 向任意会话投递自包含简报）、通过 butler_report 汇总全局进展、用 project_plan_update 纠正偏差。安全边界为工具管线硬约束：butler_send/report/models/set_model/set_team/new_session 仅限登记管家会话；管家身份只能由用户亲自输入 /butler 建立或接管（没有模型侧登记工具），接管时会通知被顶替的旧管家。butler_models 显示每个会话的代理名/状态/工作区/当前模型与思考强度；butler_set_model 切换模型与思考强度（经 LLM 目录校验，从目标下一步骤生效）；butler_set_team 开关根会话的团队模式（冷会话自动 resume 后立即释放）；butler_new_session 创建平级的独立会话，而非挂在当前会话下的子代理。健康哨兵持久化：连续 3 次模型请求失败（可配）时告警；长轮次提醒以本轮开始时间计时，空闲不计入，且仅为信息提醒，不建议、也不允许仅因超时要求目标会话停工或收轮。投递为两阶段至少一次语义，重试上限 3 次，前缀带短 id 供去重；delivered 表示已入对方收件箱，不等于已读。注意：进度为智能体自报，管家职责要求核验证据后再报完成。配置入口：插件管理页本插件条目或 profile 的 cordis.patch.yml 中 butler 行。停用移除工具/命令/哨兵/投递循环；磁盘记录保留。"
+  }
+}
