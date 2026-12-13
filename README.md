@@ -82,7 +82,7 @@ butler_set_team { targetSessionId, enabled }
 
 只对**根会话**生效，子代理会被 Team service 以 `TEAM_LEAD_REQUIRED` 拒绝。
 
-### 5. 计划跨压缩持久化
+### 6. 计划跨压缩持久化
 
 plan-keeper 把计划存成**独立的工作区数据**，压缩后重新注入：
 
@@ -90,23 +90,11 @@ plan-keeper 把计划存成**独立的工作区数据**，压缩后重新注入�
 - **写权限闸门**：有 owner 的步骤只有 owner / lead / 管家能改
 - **进度可见**：`project_plan_read` 任何同工作区会话都能读
 
-### 6. 会回答提问卡（部分验证）
-
-被派会话反问时（`ask_user_question`），管家可以用 `butler_answer_question` 代答：
-
-```
-butler_answer_question { targetSessionId }              → 列出待答问题
-butler_answer_question { targetSessionId, answer }      → 提交回答
-```
-
-走官方 `userQuestions.answer()`，不伪造回复；多问题时用 `; ` 分隔，必须逐一对应。
-⚠️ 该能力端到端场景尚未完整验证（需要真实触发提问卡）。
-
 ---
 
 ## 完整工具清单
 
-**dsh-butler（11 个）**
+**dsh-butler（10 个）**
 
 | 工具 | 一句话 |
 |---|---|
@@ -120,7 +108,6 @@ butler_answer_question { targetSessionId, answer }      → 提交回答
 | `butler_restore_session` | 恢复归档会话 |
 | `butler_list_archived` | 列出归档会话 |
 | `butler_delete_workspace` | 删除工作区注册 |
-| `butler_answer_question` | 代答目标会话的提问卡 |
 
 **plan-keeper（5 个）**
 
@@ -170,7 +157,6 @@ DSH 的会话投影里有 `turnOutline.response`，看着像回复，实际是**
 | watch 通知 | 派活后自动跟踪，但需验证重启后的恢复行为 |
 | `butler_list_archived` | 不提供归档时间和标题（官方 registry 只有 id 数组） |
 | 冷会话唤醒 | 唤醒后会**常驻内存**（设计取舍：可用性优先于内存） |
-| 提问卡回答 | 实现完成，端到端验证不完整 |
 | `butler_set_model` 对子代理 | 源码无层级检查，但运行时行为未验证 |
 
 ---
