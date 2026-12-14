@@ -13,7 +13,7 @@ import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, c
   formatInterruptedTurnAlert, modelErrorFromEvent, SESSION_FILES, sessionShortId,
   sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
   resolveSessionReference, formatSessionReferenceError,
-  buildColdSessionRows, sessionTitleFromSummary, sessionTitleText } from './logic.js'
+  buildColdSessionRows, sessionTitleFromSummary, sessionTitleText, retiredPlanFileMessage } from './logic.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -798,6 +798,10 @@ test('butler registers butler:conventions on the global prompt layer for every a
   const en = JSON.parse(read('locale/en.json')).meta.description
   assert.match(zh, /全局工具使用约定/)
   assert.match(en, /global tool-use convention/i)
+  assert.match(zh, /plan_write/)
+  assert.match(zh, /handover\.md/)
+  assert.match(en, /plan_write/)
+  assert.match(en, /handover\.md/)
   assert.match(read('README.md'), /## 全局工具使用约定/)
 })
 
@@ -1075,25 +1079,23 @@ function sessionFileHarness() {
     {
       ctx, defineTool: candidate => candidate, path, readFile, writeFile, mkdir,
       SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
-      resolveSessionReference, formatSessionReferenceError,
+      resolveSessionReference, formatSessionReferenceError, retiredPlanFileMessage,
     })
   return { tool, provisionSessionFiles, readSessionMarkdown, sessionFileLocation, files, dirs, agent, agents,
     exec: { agent: { session: { id: 'session-butler' } } } }
 }
 
-test('butler_session_files creates both skeletons, reads/writes/appends, and rejects traversal', async () => {
+test('butler_session_files creates only handover, reads/writes/appends, rejects plan and traversal', async () => {
   const h = sessionFileHarness()
   const id = h.agent.session.id
   const run = args => h.tool.execute({ targetSessionId: id, ...args }, h.exec)
 
   const listed = await run({ action: 'list' })
   assert.equal(listed.sid8, 'abcdef12')
-  assert.equal(listed.files.length, 2)
+  assert.equal(listed.files.length, 1)
   assert.equal(listed.files[0].file, 'handover')
   assert.equal(listed.files[0].path, '.butler/sessions/abcdef12/handover.md')
-  assert.equal(listed.files[1].file, 'plan')
-  assert.equal(listed.files[1].path, '.butler/sessions/abcdef12/plan.md')
-  assert.equal(h.files.size, 2)
+  assert.equal(h.files.size, 1)
 
   const handover = await run({ action: 'read', file: 'handover' })
   assert.equal(handover.exists, true)
@@ -1101,10 +1103,16 @@ test('butler_session_files creates both skeletons, reads/writes/appends, and rej
   for (const heading of ['目标', '当前状态', '关键决策', '待办', '坑与失败尝试', '证据']) {
     assert.match(handover.content, new RegExp(`^## ${heading}$`, 'm'), `handover heading ${heading}`)
   }
-  const plan = await run({ action: 'read', file: 'plan' })
-  assert.equal(plan.exists, true)
-  assert.match(plan.content, /^# 计划 — 测试会话/)
-  assert.match(plan.content, /\| # \| 步骤 \| 状态 \| 备注 \|/)
+  // plan.md is retired: every action that names it is rejected with the plan-keeper hint.
+  for (const action of ['read', 'write', 'append', 'list']) {
+    await assert.rejects(run({ action, file: 'plan' }),
+      error => /plan\.md is retired/.test(error.message)
+        && /plan_write/.test(error.message)
+        && /project_plan_\*/.test(error.message),
+      `action=${action} rejects plan.md`)
+  }
+  assert.equal(h.files.has('C:/fake-ws/.butler/sessions/abcdef12/plan.md'), false,
+    'no plan.md is ever created')
 
   const written = await run({ action: 'write', file: 'handover', content: '写入内容' })
   assert.equal(written.exists, true)
@@ -1114,16 +1122,12 @@ test('butler_session_files creates both skeletons, reads/writes/appends, and rej
   const after = await run({ action: 'read', file: 'handover' })
   assert.match(after.content, /写入内容/)
   assert.match(after.content, /追加内容/)
-  await run({ action: 'append', file: 'plan', content: '新增步骤' })
-  const planAfter = await run({ action: 'read', file: 'plan' })
-  assert.match(planAfter.content, /## 步骤/)
-  assert.match(planAfter.content, /新增步骤/)
   // List is lazy-init + read-only for existing content.
   await run({ action: 'list' })
   assert.equal((await run({ action: 'read', file: 'handover' })).content, after.content)
 
   // Short prefix resolves to the full id before file access.
-  const byShortId = await h.tool.execute({ targetSessionId: 'abcdef12', action: 'read', file: 'plan' }, h.exec)
+  const byShortId = await h.tool.execute({ targetSessionId: 'abcdef12', action: 'read', file: 'handover' }, h.exec)
   assert.equal(byShortId.sessionId, id)
   assert.equal(byShortId.exists, true)
   // A guessed/nonexistent id fails immediately with a candidate, never a write.
@@ -1140,7 +1144,7 @@ test('butler_session_files creates both skeletons, reads/writes/appends, and rej
   await assert.rejects(
     h.tool.execute({ targetSessionId: 'session-../../etc/passwd', action: 'read', file: 'handover' }, h.exec),
     /invalid targetSessionId/)
-  await assert.rejects(run({ action: 'read', file: '../../etc/passwd' }), /must be "handover" or "plan"/)
+  await assert.rejects(run({ action: 'read', file: '../../etc/passwd' }), /`file` must be "handover"/)
   assert.throws(() => h.sessionFileLocation('C:/fake-ws', '../../etc/passwd', 'handover'),
     /invalid targetSessionId/)
   await assert.rejects(
@@ -1148,11 +1152,12 @@ test('butler_session_files creates both skeletons, reads/writes/appends, and rej
     /not live/)
 })
 
-test('provisionSessionFiles creates both skeletons without overwriting existing files', async () => {
+test('provisionSessionFiles creates only handover without overwriting existing content', async () => {
   const h = sessionFileHarness()
   const id = h.agent.session.id
   await h.provisionSessionFiles(h.agent)
-  assert.equal(h.files.size, 2)
+  assert.equal(h.files.size, 1, 'only handover.md is provisioned')
+  assert.equal([...h.files.keys()].some(key => key.endsWith('plan.md')), false, 'no plan.md is created')
   assert.match(await h.readSessionMarkdown('C:/fake-ws', id, 'handover'), /^# 交接 — 测试会话/)
   const handoverPath = [...h.files.keys()].find(key => key.endsWith('handover.md'))
   h.files.set(handoverPath, 'custom')
@@ -1475,6 +1480,23 @@ test('butler_report shows handover status, butler_send can attach handover, and 
   assert.match(index, /const provisionSessionFiles = async \(agent\) => \{/)
   assert.match(index, /exec\.name !== 'butler_session_files'/)
   assert.match(index, /offSessionFiles\(\)/)
+})
+
+test('plan.md is retired across the plugin: only handover is a session file', () => {
+  const index = read('index.js')
+  const logic = read('logic.js')
+  assert.match(logic, /SESSION_FILES = Object\.freeze\(\['handover'\]\)/)
+  assert.match(logic, /export function retiredPlanFileMessage\(\)/)
+  assert.match(logic, /plan_write.*session plans|session-level/)
+  assert.match(index, /file: \{\s*type: 'string',\s*enum: \['handover'\]/)
+  assert.match(index, /retiredPlanFileMessage\(\)/)
+  assert.match(index, /file === 'plan' \? retiredPlanFileMessage\(\)/)
+  assert.match(index, /ONE fixed per-session markdown file/)
+  assert.doesNotMatch(index, /TWO fixed per-session markdown files/)
+  assert.doesNotMatch(index, /`\.butler\/sessions\/<sid8>\/handover\.md` and `plan\.md`/)
+  const reportStart = index.indexOf("name: 'butler_report'")
+  const reportBlock = index.slice(reportStart, index.indexOf("name: 'butler_send'", reportStart))
+  assert.doesNotMatch(reportBlock, /plan\.md/, 'butler_report does not read plan.md')
 })
 
 test('toolRepairRefusal guards self-repair, running sessions and healthy targets', async () => {

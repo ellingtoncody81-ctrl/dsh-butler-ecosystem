@@ -20,7 +20,7 @@ import {
   extractMarkdownSection, handoverStatusSummary, pluginManagerGuardReason,
   resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
   formatRelativeAge, compactWorkspacePath, buildColdSessionRows,
-  sessionTitleText, sessionTitleFromSummary,
+  sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage,
 } from './logic.js'
 
 test('global tool-conventions section is short and keeps the playwright boundary', () => {
@@ -41,11 +41,21 @@ test('global tool-conventions section is short and keeps the playwright boundary
   assert.match(section.text, /## 会话文件约定/)
   assert.match(section.text, /\.butler\/sessions\/<session-id前8位>\//)
   assert.match(section.text, /handover\.md/)
-  assert.match(section.text, /plan\.md/)
-  assert.match(section.text, /不要在工作区根目录或 `\.butler\/evidence\/` 新建散装 md/)
+  assert.match(section.text, /只维护一个文件/)
+  assert.doesNotMatch(section.text, /- `plan\.md`/, 'the old plan.md bullet is gone')
   assert.match(section.text, /插件重载只能靠用户重启 DSH/)
   assert.match(section.text, /不要调 `plugin_manager`/)
-  assert.ok(section.text.length <= 560, `kept short for every request (${section.text.length} chars)`)
+  assert.ok(section.text.length <= 520, `kept short for every request (${section.text.length} chars)`)
+})
+
+test('conventions point plans at plan-keeper instead of md', () => {
+  const section = TOOL_CONVENTIONS_SECTION.text
+  assert.match(section, /计划不要写进 md/)
+  assert.match(section, /plan_write/)
+  assert.match(section, /project_plan_\*/)
+  assert.doesNotMatch(section, /每个会话只维护两个文件/)
+  assert.doesNotMatch(section, /`plan\.md` —— 计划/)
+  assert.match(section, /不要在工作区根目录或 `\.butler\/evidence\/` 新建散装 md/)
 })
 
 test('plugin_manager guard allows read-only actions but refuses agent-initiated mutations', () => {
@@ -67,10 +77,12 @@ test('sessionShortId accepts real ids and rejects path traversal', () => {
   for (const bad of ['../../etc/passwd', 'session-../../etc/passwd', '..\\..\\x', '', undefined, 'session-a/b', 'session-..']) {
     assert.equal(sessionShortId(bad), undefined, `reject ${String(bad)}`)
   }
-  assert.deepEqual([...SESSION_FILES], ['handover', 'plan'])
+  assert.deepEqual([...SESSION_FILES], ['handover'])
+  assert.match(retiredPlanFileMessage(), /plan_write/)
+  assert.match(retiredPlanFileMessage(), /project_plan_\*/)
 })
 
-test('sessionFileSkeleton produces the fixed handover and plan skeletons', () => {
+test('sessionFileSkeleton produces only the handover skeleton; plan is retired', () => {
   const now = Date.UTC(2026, 11, 14, 12, 0, 0)
   const sessionId = 'session-1bbea007-7e73-4340-985b-7d38d440f403'
   const handover = sessionFileSkeleton('handover', { sessionId, title: '测试会话', now })
@@ -83,13 +95,7 @@ test('sessionFileSkeleton produces the fixed handover and plan skeletons', () =>
   assert.match(handover, /^- 已验证：$/m)
   assert.match(handover, /^- 未验证：$/m)
   assert.match(handover, /^- 阻塞：$/m)
-  const plan = sessionFileSkeleton('plan', { sessionId, title: '测试会话', now })
-  assert.match(plan, /^# 计划 — 测试会话/)
-  assert.match(plan, /- 会话：session-1bbea007-/)
-  assert.match(plan, /^\| # \| 步骤 \| 状态 \| 备注 \|$/m)
-  assert.match(plan, /^\|---\|------\|------\|------\|$/m)
-  assert.match(plan, /^\| 1 \|  \| ⏳ \|  \|$/m)
-  assert.match(plan, /^## 变更记录$/m)
+  assert.equal(sessionFileSkeleton('plan', { sessionId, title: '测试会话', now }), '')
   assert.equal(sessionFileSkeleton('other', {}), '')
 })
 
