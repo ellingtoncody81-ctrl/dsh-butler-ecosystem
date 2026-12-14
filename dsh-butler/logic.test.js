@@ -19,6 +19,8 @@ import {
   SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
   extractMarkdownSection, handoverStatusSummary, pluginManagerGuardReason,
   resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
+  formatRelativeAge, compactWorkspacePath, buildColdSessionRows,
+  sessionTitleText, sessionTitleFromSummary,
 } from './logic.js'
 
 test('global tool-conventions section is short and keeps the playwright boundary', () => {
@@ -152,6 +154,74 @@ test('resolveSessionReference resolves full ids/prefixes and reports ambiguity w
   assert.ok(missingMessage.includes('  session-a1824596-52d1-4b26-8be8-d4f837d46098  (E:\\valorant source)'))
   assert.equal(resolveSessionReference('', sessions).code, 'EMPTY')
   assert.equal(resolveSessionReference('session-zzzzzzzz', sessions).suggestions.length, 0)
+})
+
+test('formatRelativeAge and compactWorkspacePath format report columns', () => {
+  const now = 10_000_000_000
+  assert.equal(formatRelativeAge(now - 30_000, now), 'just now')
+  assert.equal(formatRelativeAge(now - 45 * 60_000, now), '45m ago')
+  assert.equal(formatRelativeAge(now - 3 * 3600_000, now), '3h ago')
+  assert.equal(formatRelativeAge(now - 2 * 86400_000, now), '2d ago')
+  assert.equal(formatRelativeAge(0, now), '—')
+  assert.equal(compactWorkspacePath('C:\\Users\\test\\Documents\\deepseek-harness\\default-workspace'), 'default-workspace')
+  assert.equal(compactWorkspacePath('E:\\valorant source\\'), 'valorant source')
+  assert.equal(compactWorkspacePath(''), '—')
+  const long = 'x'.repeat(50)
+  const compact = compactWorkspacePath(`E:\\some-parent\\${long}`)
+  assert.equal(compact.length, 36)
+  assert.equal(compact.endsWith('…'), true)
+})
+
+test('session titles are extracted from projection summaries and title snapshots, not top-level summary.title', () => {
+  assert.equal(sessionTitleText('  Project A  '), 'Project A')
+  assert.equal(sessionTitleText({ title: 'Project B', updatedAt: 1 }), 'Project B')
+  assert.equal(sessionTitleText({ title: '   ' }), undefined)
+  assert.equal(sessionTitleText(null), undefined)
+  // Real cold SessionSummary has no top-level title; the title lives in projections.values.title.
+  assert.equal(sessionTitleFromSummary({
+    sessionId: 'session-aaaa1111-1',
+    projections: { kind: 'cached', asOfSeq: 10, values: { title: { title: '排查工具集塌陷与问答验证' } } },
+  }), '排查工具集塌陷与问答验证')
+  assert.equal(sessionTitleFromSummary({
+    projections: { kind: 'cached', asOfSeq: 10, values: { title: 'Plain title' } },
+  }), 'Plain title')
+  assert.equal(sessionTitleFromSummary({ title: 'Compatibility field' }), 'Compatibility field')
+  assert.equal(sessionTitleFromSummary({ sessionId: 'x', projections: { values: {} } }), undefined)
+})
+
+test('buildColdSessionRows filters archived, sorts by activity, and truncates with omitted count', () => {
+  const now = 1_800_000_000_000
+  const rows = [
+    { id: 'session-aaaa1111-0000-0000-0000-000000000001', workspace: 'C:\\ws\\default-workspace', title: 'old', updatedAt: now - 5 * 3600_000 },
+    { id: 'session-bbbb2222-0000-0000-0000-000000000002', workspace: 'E:\\valorant source', title: '', updatedAt: now - 45 * 60_000 },
+    { id: 'session-cccc3333-0000-0000-0000-000000000003', workspace: 'C:\\ws', title: 'archived', updatedAt: now, archived: true },
+    { id: 'session-dddd4444-0000-0000-0000-000000000004', workspace: 'D:\\x', title: 'new', updatedAt: now - 3 * 60_000 },
+  ]
+  const view = buildColdSessionRows(rows, { now, limit: 2 })
+  assert.equal(view.total, 3, 'archived entry is excluded from total')
+  assert.equal(view.rows.length, 2)
+  assert.equal(view.omitted, 1)
+  assert.equal(view.rows[0].shortId, 'dddd4444')
+  assert.equal(view.rows[0].age, '3m ago')
+  assert.equal(view.rows[0].title, 'new')
+  assert.equal(view.rows[0].workspace, 'x')
+  assert.equal(view.rows[1].shortId, 'bbbb2222')
+  assert.equal(view.rows[1].title, '(untitled)', 'missing title falls back to (untitled), not an em dash')
+  assert.equal(view.rows[1].age, '45m ago')
+  assert.equal(view.rows[1].workspace, 'valorant source')
+  assert.equal(buildColdSessionRows([], { now }).total, 0)
+  assert.equal(buildColdSessionRows([{ id: 'session-eeee5555-1', archived: true }], { now }).total, 0,
+    'archived-only input produces no section rows')
+  const many = Array.from({ length: 25 }, (_, index) => ({
+    id: `session-${String(index).padStart(8, '0')}-0000`,
+    title: `t${index}`,
+    updatedAt: now - index * 60_000,
+  }))
+  const truncated = buildColdSessionRows(many, { now })
+  assert.equal(truncated.total, 25)
+  assert.equal(truncated.rows.length, 20)
+  assert.equal(truncated.omitted, 5)
+  assert.equal(truncated.rows[0].id, many[0].id)
 })
 
 test('butlerQuestionAnswer maps labels to selected and other text to custom for every question', () => {
