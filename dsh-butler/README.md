@@ -5,11 +5,13 @@
 ## 功能
 
 - **登记（无工具，仅命令）**：管家身份**只能**由用户在目标会话输入 `/butler` 建立或接管；模型侧**没有** `butler_register` 工具，任何会话都无法自封或抢占。接管时会向被顶替的旧管家投递一条 `[Butler handover]` 通知，说明其权限已失效、不要重新登记。
-- `butler_report`：全局进展汇总 —— 所有工作区项目计划（读 plan-keeper 的 `plan_keeper` 存储域）、存活会话及状态、健康标记、发件箱待投递/失败消息。**仅限登记管家会话调用**（guard 硬拒绝）。
-- `butler_send`：把**自包含简报**投递给任意会话（不限子代理树）。**仅限登记管家会话调用**。持久发件箱 + 两阶段投递：先持久化投递意图，再 steer（目标存活时秒级入队、在其下一步骤边界进入上下文；冷会话打开后送达），再持久化结果。崩溃恢复为至少一次投递，**重试上限 3 次**后标记 failed；消息前缀带短 id（`[Butler brief #xxxxxxxx]`）供接收方去重。`delivered` = 已投入对方收件箱，不等于对方已读。已投递记录保留 7 天。
-- **健康哨兵（持久化）**：观察模型请求失败等事件，计数与停滞基线落盘（重启不丢）。同一会话连续 N 次模型错误（默认 3）→ 告警管家；**长轮次提醒**：一个会话的**当前轮**运行超过 stallMinutes（默认 15）→ 向管家发一条**提醒（非命令）**，提示先查进展迹象再判断，**不得仅因超时要求目标会话停工或收轮**（每轮只提醒一次，新轮次重新武装）。计时基准是**本轮开始时间**，会话从空闲转为运行时重置 —— 轮次之间的空闲时间不会被误算成运行时长。
+- `butler_report`：全局进展汇总 —— 所有工作区项目计划（读 plan-keeper 的 `plan_keeper` 存储域）、存活会话及状态、健康标记、发件箱待投递/失败消息。**仅限登记管家会话调用**（guard 硬拒绝）。每个 live 会话附一行 `handover: <当前状态摘要>`（读取该会话的 `.butler/sessions/<sid8>/handover.md` 的「当前状态」段；没有文件或内容为空时显示 `—`）。
+- `butler_send`：把**自包含简报**投递给任意会话（不限子代理树）。**仅限登记管家会话调用**。持久发件箱 + 两阶段投递：先持久化投递意图，再 steer（目标存活时秒级入队、在其下一步骤边界进入上下文；冷会话打开后送达），再持久化结果。崩溃恢复为至少一次投递，**重试上限 3 次**后标记 failed；消息前缀带短 id（`[Butler brief #xxxxxxxx]`）供接收方去重。`delivered` = 已投入对方收件箱，不等于对方已读。已投递记录保留 7 天。可选 `attachHandover: true` 会把目标会话 handover.md 全文（截断到 4000 字符）附在简报尾部。
+- **健康哨兵（持久化）**：观察模型请求失败等事件，计数与停滞基线落盘（重启不丢）。同一会话连续 N 次模型错误（默认 3）→ 告警管家；同时监听 `turn/end`（`reason.kind=error`）和 `assistant/attempt` 的流错误 finish chunk，补齐不经过 `agent/request-error` 的 `PI_AI_ERROR` 等中断告警；按 turn 去重、连续失败 turn 逐个告警，并区分上游流中断/服务端 500/缺凭据/不支持的模型名。**长轮次提醒**：一个会话的**当前轮**运行超过 stallMinutes（默认 15）→ 向管家发一条**提醒（非命令）**，提示先查进展迹象再判断，**不得仅因超时要求目标会话停工或收轮**（每轮只提醒一次，新轮次重新武装）。计时基准是**本轮开始时间**，会话从空闲转为运行时重置 —— 轮次之间的空闲时间不会被误算成运行时长。
 - `butler_models`：**显示每个存活会话的代理名、状态、工作区、当前模型（provider/model）与思考强度** —— 弥补官方子代理目录不显示模型的缺口。仅限登记管家。
 - `butler_set_model`：**切换任意存活会话（lead/worker/管家自己）的模型与思考强度**。路由经 LLM 目录校验（provider 注册、model 可解析、effort 在目录内）；切换持久化、**从目标下一步骤生效**（运行中的步骤保持原模型）。省略 effort = 适配器默认（不继承旧值）。仅限登记管家。
+- `butler_goal`：**跨会话操控 goal 模式** —— 对任意存活会话执行 `get` / `create` / `edit` / `pause` / `resume` / `complete` / `block`。先 `get` 读当前 goal；其余变更内部使用当前 `id + revision` 作为官方 CAS ref。`create` 在已有非 `complete` goal 时透传 `GOAL_ALREADY_EXISTS`；无 goal 的变更透传 `GOAL_NOT_FOUND`；冷会话被拒绝并要求先 `butler_send`（绝不自动 resume）。`block` 缺 reason 时使用 `{ code: 'blocked-by-butler', message: 'Blocked by the registered butler' }`（官方要求 lower-kebab-case code）；每次成功状态变更写 `goal_audit` 表（target/action/before→after phase/ref/actor/time）。仅限登记管家。
+- `butler_session_files`：**固定两会话文件** —— 管理目标会话的 `.butler/sessions/<sid8>/handover.md`（交接：目标/当前状态/决策/待办/坑与失败尝试/证据）和 `plan.md`（步骤表与变更记录）。`action: read/write/append/list`，`file: handover/plan`；write/append 在文件缺失时按固定骨架初始化；write 省略 content 会写入新鲜骨架，提供 content 则替换文件；append 把内容加到末尾；list 会自动补齐两个骨架并返回路径/大小。目标必须 live；`targetSessionId`/文件名经过校验并做工作区路径包含检查，拒绝 `../` 穿越。仅限登记管家。
 - `butler_set_team`：为**根会话**开启/关闭 Agent Teams（子代理会被 DSH 拒绝 `TEAM_LEAD_REQUIRED`）。在线会话原地切换；冷会话 resume→切换→**立即释放**，不会被唤醒。仅限登记管家。
 - `butler_new_session`：创建**平级的独立新会话**（不是子代理！）—— 出现在侧栏会话列表、可像普通会话一样打开对话、**不挂在管家名下**。可指定工作目录、agent preset、可选首条消息（经持久发件箱投递）。走 `ctx.sessionController.create()`，并**通过 `workspaceRegistry.create()` + `attachSession()` 把会话挂进工作区分组**（否则侧栏不可见）。仅限登记管家。
   - ⚠️ **已知缺陷（本次修复）**：此前管家被要求「开个新会话」时会误用 `subagent` 工具，结果生成的是挂在当前会话名下的子代理（侧栏显示为「N 个子智能体」），而非独立会话。现已写入角色指引：**「新会话/新对话/并行跑」一律用 `butler_new_session`，禁止用 subagent 冒充**；subagent 只用于用户不需要单独打开的委派子任务。
@@ -20,6 +22,30 @@
   - 限制：官方 `archivedSessionIds` 只存 id，**不记录归档时间**；标题/prompt 也不在 registry 中，故列表只给 sessionId + 工作区。
 - `butler_compact`：**远程压缩任意会话的上下文** —— 调用官方 `ctx.compaction.compactNow()`（与人类 `/compact` **同一个入口**），把较早的一段历史替换成**一个摘要节点**（不删日志，可回放），随后用官方 `ctx.tokenMeter` 度量并返回**压缩前后 token 对比**（`beforeTokens` / `afterTokens` / `savedTokens` / `ratio` / `shadowedItems`）。仅限登记管家。**正在运行的会话会被拒绝**（压缩需要空闲 agent，绝不静默打断一轮）；目标是自己则拒绝；没有路由模型的会话拒绝；历史太短时返回 `compacted:false`（无事可做，不算失败）。冷会话会先 resume 加载（不跑轮次、不调模型），压缩后**只在仍由本次持有**时释放。
 - `/butler`：用户亲自输入即登记/接管管家并初始化；`/butler report`：请求全局汇报（仅管家会话的工具调用会被放行）。
+
+## 全局工具使用约定
+
+插件挂载时在**全局 system prompt 层**注册 `butler:conventions` 段（order `9200`，早于管家角色段 `9300`）。它适用于**所有工作区、所有会话、所有 agent**，不依赖某个工作区的 `AGENTS.md`（后者保留，作为双保险，不冲突）。
+
+段内容（当前共 452 字符）：
+
+```
+## 工具使用边界
+`mcp__playwright__*` 只用于联网浏览，不要用它处理本地文件或命令：
+- 读本地文件用 read / glob / grep；写用 write / edit；命令用 pwsh
+- 看本地成果（SVG/PNG/HTML）用系统默认程序打开，不要起浏览器自动化
+- browser_run_code_unsafe 无 node 动态 import，import('node:fs') 必失败
+- 插件重载只能靠用户重启 DSH，不要调 `plugin_manager`
+## 会话文件约定
+每个会话只维护两个文件，都在 `.butler/sessions/<session-id前8位>/` 下：
+- `handover.md` —— 交接：目标/当前状态/决策/待办/坑与失败尝试/证据
+- `plan.md` —— 计划：步骤表与变更记录
+不要在工作区根目录或 `.butler/evidence/` 新建散装 md；证据写进 handover.md 的「证据」段。
+```
+
+边界说明：`mcp__playwright__*` 是联网浏览器自动化；本地文件读取/检索/写入用 `read` / `glob` / `grep` / `write` / `edit`，本地命令用 `pwsh`，本地 SVG/PNG/HTML 成果用系统默认程序打开。不要尝试在 `browser_run_code_unsafe` 中动态 `import('node:fs')`。
+
+安全兜底（2026-12-14 事故）：`dsh-butler` 在 `tools.guard` 中拒绝**所有 agent 发起的 `plugin_manager` 变更类 action**（`set_plugin` / `set_bundle` / `install_bundle` / `remove_bundle` / `set_version_exemption`），只读的 `list_*` 仍允许。插件重载只能由用户在 Plugins 页面操作或重启 DSH；官方 `plugin_manager` 的配置回滚、锁不跨重载、30 秒超时修复未在 asar 内实施（见 handover 事故记录）。
 
 ## 使用方式（你只需要一个入口）
 
@@ -36,15 +62,30 @@
 | `errorAlertThreshold` | `3` | 连续模型请求失败多少次后向管家告警 |
 | `deliveryIntervalMs` | `3000` | 发件箱投递轮间隔（毫秒，≥250） |
 | `stallMinutes` | `15` | **当前轮**运行超过多少分钟发一条长轮次提醒（信息，不是命令） |
+| `questionAnswerRules` | `[]` | 规则快通道：匹配精确 session/question/answer 时零等待代答 |
+| `questionAnswerTimeoutMs` | `90000` | 最长等待管家回答的毫秒数（1,000–120,000）；到期交回原 UI 路径 |
+| `questionDeferToButler` | `true` | 规则未命中的普通提问默认挂起交给登记管家动态判断（owner 授权覆盖提问卡这一项） |
 
 配置入口：插件管理页本插件条目的配置表单，或 profile 的 `cordis.patch.yml` 中 `butler` 行。
+
+代答规则包含 `sessionId`、`questionId`、完整 `question` 和确切选项标签 `answer`；匹配时走规则快通道。未匹配时（且 `questionDeferToButler` 不为 false）由登记管家收到含会话 id、callId、全部问题/选项/detail/multiSelect 的告警，用 `butler_answer_question` 动态回答；答案文本匹配选项 label 时作为 `selected`，否则作为 `custom`。超时或取消会调用 `next()` 交回 Web UI。批准工具调用/计划审批等带 `intent` 的提问始终不接管；`butler_answer_question` 也只对普通问题生效。
+
+代答请求在等待期间尚未交给 Web 客户端：若管家先答则不会弹卡，超时才会按原路径显示。`answered: true` 表示已提交给活跃 waterfall，仍应核验目标会话的 `tool/result`。
+
+`butler_set_model` 在提交前检查目标 provider 的凭据可用性（只查询 `credentials.describe`/`describeRecord` 的 configured 状态，不读取也不写入凭据值）；配置了 API key 引用但未设置时拒绝切换并给出引用名，OAuth 路由检查已保存的登录记录。`butler_models` 会对无凭据的路由标注 `[no credential: …]`，并列出现有 provider 路由的凭据状态。`butler_report` 对 `MISSING_CREDENTIAL`/`AUTH`/401/403 等失败标记 `[credential issue]`。
 
 ## 数据位置
 
 `$DSH_HOME/storages/butler/`：
 - `global.json` — 当前登记管家与其登记时间
 - `outbox/` — 简报与提醒消息（含投递状态、尝试次数；已投递保留 7 天）
+- `question_audit/` — 普通卡代答的目标/答题会话与调用 ID、时间、裁决状态；先持久化 `attempted` 再提交，`waterfall-resolved` 不替代目标结果。
 - `health/` — 每个会话的健康记录（错误计数、本轮开始时间、停滞标记），**持久化，重启不丢**
+- `goal_audit/` — goal 控制的持久审计记录
+
+工作区内的会话文件：
+- `<workspace>/.butler/sessions/<sid8>/handover.md`、`plan.md` — 每个会话唯一的交接/计划文件（`sid8` = 去掉 `session-` 后的前 8 位）。
+- `.butler/evidence/_archived-2026-12-14/` — 旧散装证据的只读归档（原内容已并入对应 handover 的「证据」段）。
 
 ## 限制
 

@@ -4,6 +4,210 @@
  * @module @local/dsh-butler/logic
  */
 
+/**
+ * Deployment-global tool-use convention injected into every agent's system
+ * prompt by the Host plugin (unscoped registration). Keep this text short: it
+ * is sent with every model request. Order 9200 sorts before `butler:role` (9300).
+ */
+export const TOOL_CONVENTIONS_SECTION = Object.freeze({
+  name: 'butler:conventions',
+  order: 9200,
+  text: [
+    '## 工具使用边界',
+    '`mcp__playwright__*` 只用于联网浏览，不要用它处理本地文件或命令：',
+    '- 读本地文件用 read / glob / grep；写用 write / edit；命令用 pwsh',
+    '- 看本地成果（SVG/PNG/HTML）用系统默认程序打开，不要起浏览器自动化',
+    "- browser_run_code_unsafe 无 node 动态 import，import('node:fs') 必失败",
+    '- 插件重载只能靠用户重启 DSH，不要调 `plugin_manager`',
+    '## 会话文件约定',
+    '每个会话只维护两个文件，都在 `.butler/sessions/<session-id前8位>/` 下：',
+    '- `handover.md` —— 交接：目标/当前状态/决策/待办/坑与失败尝试/证据',
+    '- `plan.md` —— 计划：步骤表与变更记录',
+    '不要在工作区根目录或 `.butler/evidence/` 新建散装 md；证据写进 handover.md 的「证据」段。',
+  ].join('\n'),
+})
+
+/**
+ * Safety guard for agent-initiated plugin_manager calls. A 2026-12-14 hung
+ * self-reload left `include:butler disabled: true` on disk and locked later
+ * plugin_manager calls; agents must let the user restart DSH / use Plugins UI.
+ * Read-only listing actions stay allowed.
+ * @param action - plugin_manager's action argument.
+ * @returns a refusal reason, or undefined when the action may proceed.
+ */
+export function pluginManagerGuardReason(action) {
+  const readOnly = new Set(['list_plugins', 'list_bundles', 'list_version_exemptions'])
+  if (typeof action === 'string' && readOnly.has(action)) return undefined
+  return 'dsh-butler safety guard: agent-initiated plugin_manager mutations are disabled after the '
+    + '2026-12-14 reload-hang incident (a hung reload left the butler plugin disabled on disk). '
+    + 'Ask the user to use the Plugins page or restart DSH. Read-only list actions remain allowed.'
+}
+
+/** The two fixed per-session markdown files. */
+export const SESSION_FILES = Object.freeze(['handover', 'plan'])
+
+/**
+ * Safe directory segment for one session: 8 characters after removing the
+ * optional `session-` prefix. Rejects path separators, dots, and traversal.
+ * @param sessionId - full session id.
+ * @returns the 8-character segment, or undefined when unsafe.
+ */
+export function sessionShortId(sessionId) {
+  const raw = String(sessionId ?? '').replace(/^session-/, '')
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(raw)) return undefined
+  return raw.slice(0, 8)
+}
+
+/**
+ * Fixed missing-file skeleton for handover.md or plan.md.
+ * @param file - 'handover' or 'plan'.
+ * @param info - session id, optional title, and timestamp.
+ * @returns markdown text (empty string for an unknown file name).
+ */
+export function sessionFileSkeleton(file, { sessionId, title, now = new Date() } = {}) {
+  if (file !== 'handover' && file !== 'plan') return ''
+  const safeTitle = String(title ?? '').replace(/\s+/g, ' ').trim() || String(sessionId ?? '未命名会话')
+  const iso = new Date(now).toISOString()
+  if (file === 'handover') {
+    return [
+      `# 交接 — ${safeTitle}`,
+      `- 会话：${sessionId}`,
+      `- 更新：${iso}`,
+      '',
+      '## 目标',
+      '',
+      '## 当前状态',
+      '- 已验证：',
+      '- 未验证：',
+      '- 阻塞：',
+      '',
+      '## 关键决策',
+      '',
+      '## 待办',
+      '- [ ] ',
+      '',
+      '## 坑与失败尝试',
+      '',
+      '## 证据',
+      '',
+    ].join('\n')
+  }
+  return [
+    `# 计划 — ${safeTitle}`,
+    `- 会话：${sessionId}`,
+    `- 更新：${iso}`,
+    '',
+    '## 目标',
+    '',
+    '## 步骤',
+    '| # | 步骤 | 状态 | 备注 |',
+    '|---|------|------|------|',
+    '| 1 |  | ⏳ |  |',
+    '',
+    '## 变更记录',
+    `- ${iso} 创建`,
+    '',
+  ].join('\n')
+}
+
+/** Refresh the title and `- 更新：` metadata lines when they are present. */
+export function refreshSessionFileMeta(text, file, { title, now = new Date() } = {}) {
+  const heading = file === 'plan' ? '# 计划 — ' : '# 交接 — '
+  const safeTitle = String(title ?? '').replace(/\s+/g, ' ').trim()
+  const lines = String(text ?? '').split(/\r?\n/)
+  if (safeTitle.length > 0 && lines[0]?.startsWith(heading)) lines[0] = `${heading}${safeTitle}`
+  const iso = new Date(now).toISOString()
+  const index = lines.findIndex(line => line.startsWith('- 更新：'))
+  if (index >= 0) lines[index] = `- 更新：${iso}`
+  return lines.join('\n')
+}
+
+/** Extract one `## <heading>` section body (until the next level-2 heading). */
+export function extractMarkdownSection(text, heading) {
+  const lines = String(text ?? '').split(/\r?\n/)
+  const start = lines.findIndex(line => line.trim() === `## ${heading}`)
+  if (start < 0) return ''
+  const body = []
+  for (let index = start + 1; index < lines.length; index++) {
+    if (/^##\s/.test(lines[index].trim())) break
+    body.push(lines[index])
+  }
+  return body.join('\n').trim()
+}
+
+/** One-line handover current-status summary for butler_report. */
+export function handoverStatusSummary(text, limit = 160) {
+  const section = extractMarkdownSection(text, '当前状态')
+  if (!section) return '—'
+  const parts = section.split(/\r?\n/)
+    .map(line => line.replace(/^[-*]\s*/, '').trim())
+    .filter(line => line.length > 0 && !/^(已验证|未验证|阻塞)：$/.test(line))
+  if (parts.length === 0) return '—'
+  return truncate(parts.join('；'), limit)
+}
+
+/** Turn the butler's text answer into the official batch, using an offered label when it is one. */
+export function butlerQuestionAnswer(questions, parts) {
+  if (!Array.isArray(questions) || !Array.isArray(parts) || questions.length === 0
+    || parts.length !== questions.length) return undefined
+  const answers = []
+  for (const [index, question] of questions.entries()) {
+    // An approval or plan-review card grants authority; it is never delegated.
+    if (question?.intent !== undefined || typeof question.id !== 'string') return undefined
+    const chosen = parts[index]
+    const labels = Array.isArray(question.options) ? question.options.map(option => String(option.label)) : []
+    answers.push(labels.includes(chosen)
+      ? { id: question.id, selected: [chosen] }
+      : { id: question.id, selected: [], custom: chosen })
+  }
+  return { answers }
+}
+
+/** A rule authorizes exactly one literal answer, never an approval/review or free text. */
+export function authorizedQuestionAnswer(rules, sessionId, questions) {
+  if (questions?.length !== 1) return undefined
+  const [question] = questions
+  if (!question || question.intent !== undefined || question.detail !== undefined
+    || question.multiSelect || question.multi_select || !Array.isArray(question.options)) return undefined
+  const matching = rules.filter(rule => rule.sessionId === sessionId
+    && rule.questionId === question.id && rule.question === question.question)
+  if (matching.length !== 1) return undefined
+  const { answer } = matching[0]
+  if (!answer || answer.includes(';') || answer !== answer.trim()
+    || question.options.filter(option => option?.label === answer).length !== 1) return undefined
+  return answer
+}
+
+/** Own one request until its answer, delegation, or cancellation. First settlement wins. */
+export function createQuestionWaiter({ signal, timeoutMs, onFinish, now = Date.now }) {
+  const expiresAt = now() + timeoutMs
+  let open = true
+  let timer
+  let resolve
+  let reject
+  const result = new Promise((yes, no) => { resolve = yes; reject = no })
+  function finish(action) {
+    if (!open) return false
+    open = false
+    clearTimeout(timer)
+    signal.removeEventListener('abort', abort)
+    onFinish()
+    action()
+    return true
+  }
+  const abort = () => finish(() => reject(signal.reason ?? new Error('Question canceled')))
+  const delegate = () => finish(() => resolve(undefined))
+  const answer = (value) => {
+    if (signal.aborted) { abort(); return false }
+    if (now() >= expiresAt) { delegate(); return false }
+    return finish(() => resolve(value))
+  }
+  timer = setTimeout(delegate, timeoutMs)
+  signal.addEventListener('abort', abort, { once: true })
+  if (signal.aborted) abort()
+  return { result, answer, delegate }
+}
+
 /** Truncate text, marking the omission. */
 export function truncate(text, limit) {
   return text.length <= limit ? text : `${text.slice(0, limit)}…`
@@ -36,12 +240,72 @@ export function formatRoute(selection) {
  * @param status - optional provider HTTP status.
  * @returns one short Chinese advice line telling the user what to do next.
  */
-export function failureAdvice(code, status) {
+/** Whether one model failure is about missing, invalid, or sign-in credentials. */
+export function credentialFailure(code, status, message) {
   const c = String(code || 'UNKNOWN').toUpperCase()
-  if (c === 'RATE_LIMIT' || status === 429) return '限流，稍等或换模型'
-  if (c === 'AUTH' || c === 'MISSING_CREDENTIAL' || c === 'INVALID_CREDENTIAL'
+  if (c === 'PI_AI_ERROR') {
+    return /no API key for provider route|missing credential|no stored credential|no credential for provider/i
+      .test(String(message ?? ''))
+  }
+  return c === 'AUTH' || c === 'MISSING_CREDENTIAL' || c === 'INVALID_CREDENTIAL'
     || c === 'ACCOUNT_SIGN_IN_REQUIRED' || c === 'ACCOUNT_TOKEN_INVALID'
-    || status === 401 || status === 403) return '凭据问题，重试无用，需检查 API key / 账户配置'
+    || status === 401 || status === 403
+}
+
+/**
+ * PI_AI_ERROR wraps several upstream/provider failures, so classify by the
+ * message the adapter preserved instead of lumping every one into "retry".
+ * @param message - provider error message carried by PI_AI_ERROR.
+ * @returns one actionable Chinese advice line.
+ */
+export function piAiErrorAdvice(message) {
+  const text = String(message ?? '')
+  if (/no API key for provider route|missing credential|no stored credential|no credential for provider/i.test(text)) {
+    return '缺凭据：去模型页配置 API key'
+  }
+  if (/Upstream response stream was interrupted|stream failed|upstream.{0,40}stream/i.test(text)) {
+    return '上游流中断（中转站/服务端问题）：重试，或换 provider/模型'
+  }
+  if (/The server had an error while processing your request|internal server error/i.test(text)) {
+    return '服务端 500：重试或换路由'
+  }
+  if (/supported API model names are|model names are .{0,200} but you passed|does not support.{0,60}model/i.test(text)) {
+    return '模型名不被该 provider 支持：换成它支持的模型'
+  }
+  return text.length > 0
+    ? `PI_AI_ERROR：${truncate(text, 200)}；重试或换路由`
+    : 'PI_AI_ERROR：重试或换路由'
+}
+
+/**
+ * Decide whether one provider route has usable authentication, from the
+ * route's declared credential reference(s) and observed presence only.
+ * @param route - apiKeyEnv and/or nativeAuth declared for the route.
+ * @param observed - refs reported configured, and whether OAuth is stored.
+ * @returns ok | missing | unknown plus the refs that were checked.
+ */
+export function credentialState({ apiKeyEnv, nativeAuth } = {}, { configuredRefs = [], oauthConfigured = false } = {}) {
+  if (typeof apiKeyEnv === 'string' && apiKeyEnv.length > 0) {
+    return configurationResult([apiKeyEnv], configuredRefs.includes(apiKeyEnv), false)
+  }
+  if (nativeAuth !== undefined && nativeAuth !== null) {
+    const refs = Array.isArray(nativeAuth.env) ? nativeAuth.env.filter(ref => typeof ref === 'string' && ref.length > 0) : []
+    if (refs.some(ref => configuredRefs.includes(ref))) return configurationResult(refs, true, false)
+    if (oauthConfigured) return configurationResult(refs, true, true)
+    return configurationResult(refs, false, nativeAuth.oauth === true)
+  }
+  return { status: 'unknown', refs: [], oauth: false }
+}
+
+function configurationResult(refs, configured, oauth) {
+  return { status: configured ? 'ok' : 'missing', refs, oauth }
+}
+
+export function failureAdvice(code, status, message) {
+  const c = String(code || 'UNKNOWN').toUpperCase()
+  if (c === 'PI_AI_ERROR') return piAiErrorAdvice(message)
+  if (c === 'RATE_LIMIT' || status === 429) return '限流，稍等或换模型'
+  if (credentialFailure(code, status, message)) return '凭据问题，重试无用，需检查 API key / 账户配置'
   if (c === 'QUOTA' || c === 'ACCOUNT_QUOTA') return '余额耗尽，需充值或换 provider'
   if (c === 'CONTENT_REFUSED' || status === 422) return '内容被拒，修改输入后重试'
   if (c === 'CONTEXT_WINDOW_EXCEEDED') return '上下文超限，压缩该会话（butler_compact）或开新会话'
@@ -50,7 +314,7 @@ export function failureAdvice(code, status) {
     return '模型路由无效，换模型'
   }
   if (c === 'TIMEOUT' || c === 'TRANSPORT' || c === 'SERVER' || c === 'STREAM_CLOSED'
-    || c === 'MALFORMED_RESPONSE' || c === 'EMPTY_RESPONSE' || c === 'PI_AI_ERROR'
+    || c === 'MALFORMED_RESPONSE' || c === 'EMPTY_RESPONSE'
     || (status !== undefined && status >= 500)) return '重试，或换 provider / 模型'
   if (c === 'ABORTED') return '请求被中断（通常是人为停止），如非本意请重试'
   return '重试；反复出现则换 provider / 模型'
@@ -91,7 +355,97 @@ export function formatFailureAlert({ sessionId, code, status, message, requestId
   if (requestId) lines.push(`requestId：${requestId}`)
   lines.push(`连续失败：${consecutiveErrors} 次`)
   if (now) lines.push(`时间：${new Date(now).toISOString()}`)
-  lines.push(`建议：${failureAdvice(code, status)}`)
+  lines.push(`建议：${failureAdvice(code, status, message)}`)
+  return lines.join('\n')
+}
+
+/**
+ * Whether a finished turn must raise the "model error interrupted this turn"
+ * alert.
+ *
+ * The user's requirement is: report ANY model error that ENDED a turn, not only
+ * a long consecutive-failure streak. The distinction that makes this safe is
+ * the turn outcome:
+ *
+ * - The host retries inside a request, and a failed attempt that the NEXT
+ *   attempt recovers from does not end the turn, so `consecutiveErrors` alone
+ *   would over-report.
+ * - Only when the turn actually stopped while the session still carried errors
+ *   did the failure cost the user work — that is what this predicate reports.
+ *
+ * An episode is reported once PER TURN. A failed attempt that the next attempt
+ * recovers from clears its in-turn marker and never reaches this predicate, so
+ * it does not over-report. Two different turns that both end in error must
+ * alert separately — repeated failure is exactly what the user needs to hear.
+ * @param entry - the session's health record, with the error facts re-seated by
+ *   the caller (observeTurnStopping clears `consecutiveErrors` by design).
+ * @param turnHadError - whether the turn that just stopped carried a model error.
+ * @param turn - the turn number when known; used for per-turn de-duplication.
+ * @returns true when the interrupted-turn alert is due now.
+ */
+export function errorInterruptDue(entry, turnHadError, turn) {
+  if (!entry) return false
+  if (turnHadError !== true) return false
+  const errors = Number(entry.consecutiveErrors) || 0
+  const marked = entry.turnErrorAt !== undefined && entry.turnErrorAt > 0
+  if (errors <= 0 && !marked) return false
+  if (turn !== undefined) {
+    return entry.interruptedTurnAlertedTurn !== turn
+  }
+  // Legacy callers without a turn number keep the old one-alert-per-episode
+  // suppression; live handlers always pass the turn.
+  if (entry.errorEpisodeAlertedAt !== undefined && entry.errorEpisodeAlertedAt > 0) return false
+  return true
+}
+
+/**
+ * Extract a model failure (or a successful assistant message) from a durable
+ * session event. `turn/end` is authoritative for a failed turn; an
+ * `assistant/attempt` finish chunk catches a stream that threw before the loop
+ * could dispatch `agent/request-error` (the PI_AI_ERROR incident).
+ * @param event - one session event (`type`, `data`).
+ * @returns the normalized observation, or undefined for unrelated events.
+ */
+export function modelErrorFromEvent(event) {
+  if (!event || typeof event !== 'object') return undefined
+  const data = event.data
+  if (event.type === 'assistant/message') return { kind: 'assistant-message', turn: data?.turn }
+  if (event.type === 'turn/end') {
+    if (data?.reason?.kind !== 'error') return undefined
+    return { kind: 'turn-end', turn: data?.turn, failure: data.reason.error ?? {} }
+  }
+  if (event.type === 'assistant/attempt') {
+    const stream = data?.stream
+    if (!Array.isArray(stream)) return undefined
+    for (let index = stream.length - 1; index >= 0; index--) {
+      const chunk = stream[index]?.chunk
+      if (chunk?.type !== 'finish') continue
+      if (chunk.reason?.kind !== 'error') return undefined
+      return { kind: 'attempt', turn: data?.turn, failure: chunk.reason.failure ?? {} }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Render the "this turn was interrupted by a model error" alert.
+ *
+ * Distinct from {@link formatFailureAlert}: that one is a threshold alarm for a
+ * host that kept failing, this one reports a single failure that already cost a
+ * finished turn. Same facts, different meaning and different advice.
+ */
+export function formatInterruptedTurnAlert({ sessionId, code, status, message, requestId, route, consecutiveErrors, turn, now }) {
+  const lines = ['⚠️ 本轮因模型错误中断', `会话：${sessionId}`]
+  if (route) lines.push(`路由：${route}`)
+  const codeLine = String(code || 'UNKNOWN') + (status === undefined ? '' : ` (HTTP ${status})`)
+  const detail = truncate(String(message || '').trim(), 300)
+  lines.push(`错误：${codeLine}${detail ? ` — ${detail}` : ''}`)
+  if (requestId) lines.push(`requestId：${requestId}`)
+  if (turn !== undefined) lines.push(`中断回合：turn ${turn}`)
+  lines.push(`本轮失败：${consecutiveErrors} 次（宿主内部重试仍未能恢复，回合已结束）`)
+  if (now) lines.push(`时间：${new Date(now).toISOString()}`)
+  lines.push(`建议：${failureAdvice(code, status, message)}`)
+  lines.push('（这是自动告警。请转告用户：该会话本轮没产出结果，需要重发或换路由。）')
   return lines.join('\n')
 }
 
@@ -197,6 +551,12 @@ export function observeStatus(record, status, now) {
   if (status === 'running' && record.lastStatus !== 'running') {
     next.turnStartedAt = now
     next.stallAlerted = false
+    // A new turn starts with no in-turn model failure; stale markers from a
+    // previous failed turn must not make this turn look interrupted.
+    next.turnErrorAt = undefined
+    next.attemptErrorAt = undefined
+    next.turnFailureCount = 0
+    next.consecutiveErrors = 0
   }
   return next
 }
@@ -276,10 +636,17 @@ export function stallNoticeDue(entry, registryButlerId, now, stallMinutes) {
  * rule below is deliberately narrow to avoid widening the authority:
  *
  *   'allow'     — the caller IS the registered butler;
- *   'migrate'   — the caller shares the registered butler's cwd, was created
- *                 AFTER it was registered, and is a ROOT session (a rewound
- *                 continuation of the same working conversation);
+ *   'migrate'   — the registered butler's agent is GONE (disposed by a fork or
+ *                 rewind), the caller shares its cwd, was created after the
+ *                 registration, and is a ROOT session;
  *   'deny'      — everything else, including subagents and other sessions.
+ *
+ * The `registeredStillLive` gate is load-bearing, not a nicety. Without it the
+ * rule degenerated into "whoever calls a butler tool last owns the role": on
+ * 2026-12-14 a developer session in the SAME workspace took the identity from a
+ * healthy butler for 73 seconds and every dispatched-task alert went to the
+ * wrong session (`.butler/evidence/butler-identity-race.md`). A live butler is
+ * by definition not a fork casualty, so requalifying never needs migration.
  *
  * An empty registry never migrates: only the user's /butler may create the
  * role from nothing.
@@ -293,14 +660,24 @@ export function butlerIdentityDecision({
   registeredSessionId,
   registeredCwd,
   registeredAt,
+  registeredStillLive,
 }) {
   if (!registeredSessionId) {
     return { action: 'deny', reason: 'no butler is registered yet; the user initializes one with /butler in the intended session' }
   }
   if (callerSessionId === registeredSessionId) return { action: 'allow' }
-  // Migration is only for a forked continuation of the SAME conversation:
-  // same workspace directory, created after registration, and a root session
-  // (subagents inherit their root and must never seize the role).
+  // A live registered butler still owns the role. Taking it from a running
+  // session would silently redirect every alert to the caller.
+  if (registeredStillLive !== false) {
+    return {
+      action: 'deny',
+      reason: 'butler tools are restricted to the registered butler session '
+        + `(${registeredSessionId}, still live); this session is not the butler`,
+    }
+  }
+  // Migration is only for a forked continuation of the SAME conversation: the
+  // original is gone, same workspace directory, created after registration, and
+  // a root session (subagents inherit their root and must never seize the role).
   if (callerIsRoot !== true) {
     return { action: 'deny', reason: 'butler tools are restricted to the registered butler session' }
   }
@@ -315,7 +692,7 @@ export function butlerIdentityDecision({
   }
   return {
     action: 'migrate',
-    reason: 'the registered butler session was replaced (session fork/rewind); butler identity migrated to this session',
+    reason: 'the registered butler session is gone (fork/rewind); butler identity migrated to this session',
   }
 }
 
@@ -451,7 +828,15 @@ export function toolSetAlertDue(health, previous) {
   return previous !== 'degraded'
 }
 
-/** Render the tool-set degradation alert the butler relays to the user. */
+/**
+ * Render the tool-set degradation alert the butler relays to the user.
+ *
+ * The advice deliberately does NOT promise self-healing: `session-8ff256ba`
+ * resumed three times and stayed degraded after two of them
+ * (`.butler/evidence/tool-recovery-round3.md`), so "send another message" is
+ * not a reliable remedy. The first step is always to find out WHAT the preset
+ * tree is waiting for.
+ */
 export function formatToolSetAlert({ sessionId, missing, severity, total, now }) {
   const what = missing.join(', ')
   const when = new Date(now || Date.now()).toISOString().replace('T', ' ').slice(0, 19)
@@ -463,9 +848,58 @@ export function formatToolSetAlert({ sessionId, missing, severity, total, now })
     + `\n当前工具数：${total}`
     + `\n缺失：${what}`
     + `\n时间：${when}Z`
-    + '\n原因：预设插件树挂载时部分插件仍在等待 Host 服务，被标为 pending 而未就绪'
-    + '\n（DSH 已知行为，非损坏，通常 1-3 轮内自愈）'
-    + '\n建议：**直接在该会话再发一条消息**，不要新开会话——'
-    + '下一个 turn 会重新挂载预设树，核心工具通常恢复。'
-    + '若连续 3 轮仍缺，再考虑新开会话。'
+    + '\n原因：预设插件树挂载时部分插件未激活（行被标为 pending，或绑定已失效）'
+    + '\n建议：先运行 `butler_tool_diagnose` 确认是哪个 preset 行在等待服务。'
+    + '若为 pending 行且持续不恢复，需重启 DSH（重载插件无效）。'
+}
+
+/**
+ * Why a tool-set repair must be refused before the (destructive) dispose runs,
+ * or `undefined` when it may proceed.
+ *
+ * Repair is `dispose → resume`, which is the ONLY way to force `mountPreset`
+ * to re-run for an already-live agent: `select()` refuses any started session
+ * and `recompose()` is a no-op for the current generation (see
+ * `.butler/evidence/tool-recovery.md` §2). Disposing an agent cancels its turn,
+ * so every guard below exists to make sure that only happens deliberately.
+ *
+ * @param sessionId - target session.
+ * @param ownSessionId - caller, which must never repair itself mid-turn.
+ * @param status - live agent status, or 'idle' for a handle we resumed ourselves.
+ * @param hasPersistence - whether `sessionPersistence` is mounted (resume needs it).
+ * @param currentlyMissing - core tools missing right now; empty means "already healthy".
+ * @param force - caller override for a running session.
+ * @returns refusal text, or undefined when the repair may run.
+ */
+export function toolRepairRefusal({ sessionId, ownSessionId, status, hasPersistence, currentlyMissing, force }) {
+  if (!sessionId) return '`targetSessionId` must be a non-empty string'
+  if (ownSessionId !== undefined && sessionId === ownSessionId) {
+    return `refusing to repair ${sessionId}: it is the session issuing this call. `
+      + 'Disposing the caller would cancel the very turn making the request; repair it from another session.'
+  }
+  if (currentlyMissing !== undefined && Array.isArray(currentlyMissing) && currentlyMissing.length === 0) {
+    return `nothing to repair on ${sessionId}: every core tool is already present`
+  }
+  if (hasPersistence === false) {
+    return 'cannot repair: session persistence is not configured, so the disposed agent could not be resumed'
+  }
+  if (status === 'running' && force !== true) {
+    return `refusing to repair ${sessionId}: the session is RUNNING and a repair disposes the agent, `
+      + 'which cancels the current turn. Wait for it to go idle, or pass `force: true` if losing that turn is acceptable.'
+  }
+  return undefined
+}
+
+/** Render the outcome of a tool-set repair. */
+export function formatToolRepairResult({ sessionId, before, after, repaired, reason }) {
+  const list = names => (names.length === 0 ? 'none' : names.join(', '))
+  if (!repaired) {
+    return `Tool-set repair on ${sessionId} did NOT fix the session: ${reason || 'unknown reason'}\n`
+      + `  before: ${before.length === 0 ? 'all core tools present' : 'missing ' + list(before)}\n`
+      + `  after:  ${after.length === 0 ? 'all core tools present' : 'missing ' + list(after)}`
+  }
+  return `Tool-set repair on ${sessionId} succeeded (dispose → resume re-mounted the preset subtree).\n`
+    + `  before: missing ${list(before)}\n`
+    + '  after:  all core tools present\n'
+    + 'The session keeps its full history; the next message it receives will see `pwsh`/`read`/`write` again.'
 }
