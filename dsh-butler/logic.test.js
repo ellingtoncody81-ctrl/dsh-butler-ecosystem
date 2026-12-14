@@ -18,6 +18,7 @@ import {
   modelErrorFromEvent, piAiErrorAdvice, TOOL_CONVENTIONS_SECTION,
   SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
   extractMarkdownSection, handoverStatusSummary, pluginManagerGuardReason,
+  resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
 } from './logic.js'
 
 test('global tool-conventions section is short and keeps the playwright boundary', () => {
@@ -106,6 +107,51 @@ test('refreshSessionFileMeta and handoverStatusSummary handle updates and empty 
   assert.equal(extractMarkdownSection(filled, '目标'), '')
   assert.equal(handoverStatusSummary('no heading here'), '—')
   assert.ok(handoverStatusSummary(`## 当前状态\n- 已验证：${'x'.repeat(400)}`).length <= 161)
+})
+
+test('resolveSessionReference resolves full ids/prefixes and reports ambiguity with candidates', () => {
+  const sessions = [
+    { id: 'session-a1824596-52d1-4b26-8be8-d4f837d46098', workspace: 'E:\\valorant source' },
+    { id: 'session-a1824596-aaaa-4b26-8be8-d4f837d46099', workspace: 'E:\\other' },
+    { id: 'session-1bbea007-7e73-4340-985b-7d38d440f403', workspace: 'C:\\ws' },
+  ]
+  const full = resolveSessionReference('session-1bbea007-7e73-4340-985b-7d38d440f403', sessions)
+  assert.equal(full.ok, true)
+  assert.equal(full.resolvedFrom, 'full')
+  assert.equal(full.session.id, 'session-1bbea007-7e73-4340-985b-7d38d440f403')
+
+  const short = resolveSessionReference('1bbea007', sessions)
+  assert.equal(short.ok, true)
+  assert.equal(short.resolvedFrom, 'prefix')
+  assert.equal(short.session.id, 'session-1bbea007-7e73-4340-985b-7d38d440f403')
+  assert.equal(resolveSessionReference('session-1bbea007', sessions).session.id, short.session.id)
+  assert.equal(resolveSessionReference('1bbea007-7e73', sessions).session.id, short.session.id)
+
+  const ambiguous = resolveSessionReference('a1824596', sessions)
+  assert.equal(ambiguous.ok, false)
+  assert.equal(ambiguous.code, 'AMBIGUOUS')
+  assert.equal(ambiguous.matches.length, 2)
+  const ambiguousMessage = formatSessionReferenceError(ambiguous)
+  assert.match(ambiguousMessage, /ambiguous session id "a1824596" matches 2 sessions:/)
+  assert.match(ambiguousMessage, /a1824596-52d1-4b26-8be8-d4f837d46098/)
+  assert.match(ambiguousMessage, /a1824596-aaaa-4b26-8be8-d4f837d46099/)
+  assert.match(ambiguousMessage, /Provide a longer prefix or the full session id\./)
+
+  const uniqueLong = resolveSessionReference('a1824596-52d1', sessions)
+  assert.equal(uniqueLong.ok, true)
+  assert.equal(uniqueLong.session.id, 'session-a1824596-52d1-4b26-8be8-d4f837d46098')
+
+  const missing = resolveSessionReference('session-a1824596-0ffe-4f4a-9d34-1c2e2a6a4b16', sessions)
+  assert.equal(missing.ok, false)
+  assert.equal(missing.code, 'NOT_FOUND')
+  assert.equal(missing.suggestions.length, 2)
+  const missingMessage = formatSessionReferenceError(missing)
+  assert.match(missingMessage,
+    /^no session "session-a1824596-0ffe-4f4a-9d34-1c2e2a6a4b16" exists in any registered workspace\./)
+  assert.match(missingMessage, /Did you mean:/)
+  assert.ok(missingMessage.includes('  session-a1824596-52d1-4b26-8be8-d4f837d46098  (E:\\valorant source)'))
+  assert.equal(resolveSessionReference('', sessions).code, 'EMPTY')
+  assert.equal(resolveSessionReference('session-zzzzzzzz', sessions).suggestions.length, 0)
 })
 
 test('butlerQuestionAnswer maps labels to selected and other text to custom for every question', () => {
@@ -443,6 +489,41 @@ test('butlerIdentityDecision migrates identity across a fork', () => {
   const decision = butlerIdentityDecision({ ...REG, ...forkedCaller, registeredStillLive: false })
   assert.equal(decision.action, 'migrate', 'a later root session in the same cwd inherits the role')
   assert.match(decision.reason, /migrated/)
+})
+
+test('isVerifiedForkOf requires a seeded session whose inherited prefix matches the source', () => {
+  const events = [
+    { type: 'turn/start', time: 100 },
+    { type: 'user/message', time: 101 },
+    { type: 'turn/end', time: 102 },
+  ]
+  const source = { eventAt: seq => events[seq] }
+  const seeded = (count = 2) => ({
+    header: { isSeeded: true },
+    inheritedEventCount: count,
+    eventAt: seq => events[seq],
+  })
+  assert.equal(isVerifiedForkOf(seeded(2), source), true)
+  assert.equal(isVerifiedForkOf({ ...seeded(2), header: { isSeeded: false } }, source), false,
+    'a normal session is never a fork')
+  assert.equal(isVerifiedForkOf(seeded(0), source), false, 'zero inherited events cannot prove lineage')
+  assert.equal(isVerifiedForkOf({ ...seeded(2), eventAt: seq => ({ ...events[seq], time: 9 }) }, source), false,
+    'a different event fingerprint is not a fork of this source')
+  assert.equal(isVerifiedForkOf({ ...seeded(2), inheritedEventCount: undefined }, source), false)
+  assert.equal(isVerifiedForkOf(seeded(2), undefined), false)
+  assert.equal(isVerifiedForkOf({ ...seeded(2), eventAt: seq => { if (seq === 1) throw new Error('boom'); return events[seq] } }, source), false)
+})
+
+test('butlerIdentityDecision migrates a verified seeded fork even while the old butler is live', () => {
+  const verified = { ...REG, ...forkedCaller, registeredStillLive: true, callerIsForkOfRegistered: true }
+  const decision = butlerIdentityDecision(verified)
+  assert.equal(decision.action, 'migrate', 'official fork keeps the source live; a verified seeded fork may take over')
+  assert.match(decision.reason, /verified fork/)
+  assert.equal(butlerIdentityDecision({ ...verified, callerIsForkOfRegistered: false }).action, 'deny',
+    'same-workspace non-fork sessions still cannot steal the role')
+  assert.equal(butlerIdentityDecision({ ...verified, callerCwd: 'C:\\other' }).action, 'deny')
+  assert.equal(butlerIdentityDecision({ ...verified, callerCreatedAt: 500_000 }).action, 'deny')
+  assert.equal(butlerIdentityDecision({ ...verified, callerIsRoot: false }).action, 'deny')
 })
 
 // The 2026-12-14 incident: a developer session in the SAME workspace took the

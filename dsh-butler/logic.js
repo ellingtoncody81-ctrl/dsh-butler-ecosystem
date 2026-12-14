@@ -43,6 +43,104 @@ export function pluginManagerGuardReason(action) {
     + 'Ask the user to use the Plugins page or restart DSH. Read-only list actions remain allowed.'
 }
 
+/**
+ * Resolve a full session id or a unique prefix (with or without the `session-`
+ * prefix) against the known session catalogue. Returns structured failures so
+ * callers never queue a guessed id.
+ * @param input - requested session id or prefix.
+ * @param sessions - catalogue entries `{ id, cwd?, workspace? }`.
+ * @param options - optional `maxSuggestions`.
+ * @returns `{ ok: true, session, resolvedFrom }` or a failure with suggestions.
+ */
+export function resolveSessionReference(input, sessions, options = {}) {
+  const raw = String(input ?? '').trim()
+  if (raw.length === 0) return { ok: false, code: 'EMPTY', input: raw, suggestions: [] }
+  const entries = Array.isArray(sessions)
+    ? sessions.filter(entry => entry && typeof entry.id === 'string' && entry.id.length > 0)
+    : []
+  const exact = entries.find(entry => entry.id === raw)
+  if (exact) return { ok: true, exact: true, resolvedFrom: 'full', session: exact }
+  const lower = raw.toLowerCase()
+  const needle = lower.startsWith('session-') ? lower : `session-${lower}`
+  const matches = entries.filter(entry => entry.id.toLowerCase().startsWith(needle))
+  if (matches.length === 1) {
+    return { ok: true, exact: false, resolvedFrom: 'prefix', session: matches[0] }
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false, code: 'AMBIGUOUS', input: raw, matches, totalMatches: matches.length,
+    }
+  }
+  const maxSuggestions = Number.isInteger(options.maxSuggestions) && options.maxSuggestions > 0
+    ? options.maxSuggestions : 5
+  return {
+    ok: false, code: 'NOT_FOUND', input: raw,
+    suggestions: suggestSessionReferences(raw, entries, maxSuggestions),
+  }
+}
+
+/** Rank candidate sessions for a not-found id: same 8-char prefix first, then common prefix. */
+function suggestSessionReferences(input, entries, max) {
+  const lower = input.toLowerCase()
+  const body = lower.startsWith('session-') ? lower.slice('session-'.length) : lower
+  const inputSid = body.slice(0, 8)
+  const scored = []
+  for (const entry of entries) {
+    const id = entry.id.toLowerCase()
+    const idBody = id.startsWith('session-') ? id.slice('session-'.length) : id
+    let score = 0
+    if (inputSid.length >= 4 && idBody.slice(0, inputSid.length) === inputSid) score += 1000
+    let lcp = 0
+    while (lcp < id.length && lcp < lower.length && id[lcp] === lower[lcp]) lcp += 1
+    let lcpBody = 0
+    while (lcpBody < idBody.length && lcpBody < body.length && idBody[lcpBody] === body[lcpBody]) lcpBody += 1
+    score += lcpBody
+    if (score >= 4) scored.push({ entry, score })
+  }
+  scored.sort((a, b) => b.score - a.score || (a.entry.id < b.entry.id ? -1 : 1))
+  return scored.slice(0, max).map(item => item.entry)
+}
+
+/**
+ * Format a failed session resolution as an actionable error message with
+ * candidates (never a bare "not found" for a mistyped id).
+ * @param result - failure returned by {@link resolveSessionReference}.
+ * @param options - optional `maxCandidates`.
+ * @returns human-readable message.
+ */
+export function formatSessionReferenceError(result, options = {}) {
+  const maxCandidates = Number.isInteger(options.maxCandidates) && options.maxCandidates > 0
+    ? options.maxCandidates : 10
+  const describe = entry => {
+    const where = entry.workspace || entry.cwd
+    return `  ${entry.id}${typeof where === 'string' && where.length > 0 ? `  (${where})` : ''}`
+  }
+  if (!result) return 'session reference could not be resolved'
+  if (result.code === 'EMPTY') return '`targetSessionId` must be a non-empty string'
+  if (result.code === 'AMBIGUOUS') {
+    const matches = result.matches || []
+    const total = result.totalMatches ?? matches.length
+    const lines = [`ambiguous session id "${result.input}" matches ${total} sessions:`]
+    for (const entry of matches.slice(0, maxCandidates)) lines.push(describe(entry))
+    if (total > maxCandidates) {
+      lines.push(`…and ${total - maxCandidates} more; provide a longer prefix or the full session id.`)
+    } else {
+      lines.push('Provide a longer prefix or the full session id.')
+    }
+    return lines.join('\n')
+  }
+  if (result.code === 'NOT_FOUND') {
+    const lines = [`no session "${result.input}" exists in any registered workspace.`]
+    const suggestions = result.suggestions || []
+    if (suggestions.length > 0) {
+      lines.push('Did you mean:')
+      for (const entry of suggestions.slice(0, maxCandidates)) lines.push(describe(entry))
+    }
+    return lines.join('\n')
+  }
+  return `cannot resolve session "${result.input ?? ''}"`
+}
+
 /** The two fixed per-session markdown files. */
 export const SESSION_FILES = Object.freeze(['handover', 'plan'])
 
@@ -627,6 +725,33 @@ export function stallNoticeDue(entry, registryButlerId, now, stallMinutes) {
 }
 
 /**
+ * Prove a session is a seeded fork of another session's log by fingerprinting
+ * the inherited event prefix (type + time, first 64 events). Official fork()
+ * copies the source prefix unchanged while keeping the source alive.
+ * @param callerSession - candidate forked Session (needs header/inheritedEventCount/eventAt).
+ * @param sourceSession - the registered source Session.
+ * @returns true only for a non-empty matching inherited prefix.
+ */
+export function isVerifiedForkOf(callerSession, sourceSession, { sampleLimit = 64 } = {}) {
+  try {
+    if (callerSession?.header?.isSeeded !== true) return false
+    const inherited = Number(callerSession.inheritedEventCount ?? 0)
+    if (!Number.isSafeInteger(inherited) || inherited <= 0) return false
+    if (typeof callerSession.eventAt !== 'function' || typeof sourceSession?.eventAt !== 'function') return false
+    const limit = Number.isInteger(sampleLimit) && sampleLimit > 0 ? sampleLimit : 64
+    const sample = Math.min(inherited, limit)
+    for (let seq = 0; seq < sample; seq += 1) {
+      const mine = callerSession.eventAt(seq)
+      const theirs = sourceSession.eventAt(seq)
+      if (!mine || !theirs || mine.type !== theirs.type || mine.time !== theirs.time) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Decide whether a caller may use butler tools, including identity MIGRATION
  * across a session fork.
  *
@@ -636,17 +761,21 @@ export function stallNoticeDue(entry, registryButlerId, now, stallMinutes) {
  * rule below is deliberately narrow to avoid widening the authority:
  *
  *   'allow'     — the caller IS the registered butler;
- *   'migrate'   — the registered butler's agent is GONE (disposed by a fork or
- *                 rewind), the caller shares its cwd, was created after the
- *                 registration, and is a ROOT session;
+ *   'migrate'   — the caller is a ROOT session in the same cwd, created after
+ *                 registration, and either (a) the registered butler's agent is
+ *                 gone (legacy fork/rewind), or (b) the registered butler is
+ *                 still live but the caller is a verified fork of its log
+ *                 (`isSeeded` + matching inherited event prefix);
  *   'deny'      — everything else, including subagents and other sessions.
  *
- * The `registeredStillLive` gate is load-bearing, not a nicety. Without it the
- * rule degenerated into "whoever calls a butler tool last owns the role": on
- * 2026-12-14 a developer session in the SAME workspace took the identity from a
- * healthy butler for 73 seconds and every dispatched-task alert went to the
- * wrong session (`.butler/evidence/butler-identity-race.md`). A live butler is
- * by definition not a fork casualty, so requalifying never needs migration.
+ * The old `registeredStillLive` blanket gate assumed a fork always disposes the
+ * source. The official controller's fork (`commands.ts:230-311`) does NOT: the
+ * source may remain live while the new seeded session takes over. Denying every
+ * live-source fork made a legitimate rewind/fork (butler a2fe8920 → a9675b11)
+ * lose all butler tools. We now allow that case only when the caller is proven
+ * to be a fork of the registered butler's own log (prefix fingerprint match),
+ * which still blocks the 2026-12-14 same-workspace dev-session identity theft
+ * (`.butler/evidence/butler-identity-race.md`).
  *
  * An empty registry never migrates: only the user's /butler may create the
  * role from nothing.
@@ -661,14 +790,28 @@ export function butlerIdentityDecision({
   registeredCwd,
   registeredAt,
   registeredStillLive,
+  callerIsForkOfRegistered,
 }) {
   if (!registeredSessionId) {
     return { action: 'deny', reason: 'no butler is registered yet; the user initializes one with /butler in the intended session' }
   }
   if (callerSessionId === registeredSessionId) return { action: 'allow' }
-  // A live registered butler still owns the role. Taking it from a running
-  // session would silently redirect every alert to the caller.
+  const sameLineage = callerIsRoot === true
+    && typeof callerCwd === 'string' && callerCwd.length > 0
+    && typeof registeredCwd === 'string' && registeredCwd.length > 0
+    && callerCwd === registeredCwd
+    && typeof callerCreatedAt === 'number' && typeof registeredAt === 'number'
+    && callerCreatedAt > registeredAt
+  // A live registered butler keeps the role UNLESS the caller is a verified
+  // seed-fork of that same log (the source stayed live across the fork).
   if (registeredStillLive !== false) {
+    if (sameLineage && callerIsForkOfRegistered === true) {
+      return {
+        action: 'migrate',
+        reason: 'the registered butler is still live, but this session is a verified fork of its log '
+          + '(seeded + inherited prefix match); butler identity migrated to this session',
+      }
+    }
     return {
       action: 'deny',
       reason: 'butler tools are restricted to the registered butler session '
