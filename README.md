@@ -24,7 +24,7 @@
 
 ---
 
-## 七个能力
+## 八个能力
 
 ### 1. 一个入口，指挥全局
 
@@ -156,6 +156,20 @@ butler_compact { targetSessionId }
 
 派发的会话收轮时，同一 turn 的多个任务**合并成一条通知**，不会一次刷屏。
 
+### 8. 工具集降级监测
+
+DSH 有一种静默故障：会话运行到中途，`pwsh` / `read` / `write` 等核心工具会突然消失，只报 `Error: unknown tool`，不弹窗、不写日志。
+
+原因是宿主层的预设挂载在某些时序下拿不到完整工具表。管家在 `agent/pre-step` 阶段检查核心工具是否齐全：
+
+```
+CORE_TOOLS = ['pwsh', 'read', 'write', 'edit', 'glob', 'grep']
+```
+
+**任一缺失即告警**，并按严重度分级（缺 `pwsh`/`read`/`write` 为 critical）。告警按“发作期”去重——只在正常→降级的那一次边沿提醒，恢复后重新武装。
+
+实测该状态通常 1–3 轮内自愈，所以提示是「再发一条消息」而不是「新开会话」。
+
 ---
 
 ## 三条设计原则
@@ -223,6 +237,7 @@ plugin_manager install_bundle target=<仓库路径>/plan-keeper
 ## 许可
 
 [MIT](LICENSE) —— 随便用，商用也行，保留版权声明即可。
+
 
 
 

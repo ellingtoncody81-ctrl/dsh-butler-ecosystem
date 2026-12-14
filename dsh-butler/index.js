@@ -18,7 +18,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId } from './logic.js'
+import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -79,6 +79,10 @@ const healthRecordSchema = zod.object({
   lastRoute: zod.string().optional(),
   /** When the last model-failure alert fired, so recovery can be reported once. */
   alertedAt: zod.number().optional(),
+  /** Last observed tool-set state, so one degradation alerts once per episode. */
+  toolSetState: zod.enum(['ok', 'degraded']).optional(),
+  /** When the tool-set degradation alert fired. */
+  toolSetAlertedAt: zod.number().optional(),
 })
 
 const registrySchema = zod.object({
@@ -196,7 +200,7 @@ export async function apply(ctx, config) {
       entry = {
         sessionId, consecutiveErrors: 0, lastError: '', lastErrorAt: 0,
         lastTurnEndAt: Date.now(), turnStartedAt: undefined, lastStatus: 'idle',
-        lastSeen: Date.now(), stallAlerted: false,
+        lastSeen: Date.now(), stallAlerted: false, toolSetState: 'ok', toolSetAlertedAt: 0,
       }
       health.set(sessionId, entry)
     }
@@ -1466,6 +1470,38 @@ export async function apply(ctx, config) {
       if (route) {
         entry.lastRoute = route
         persistHealth(payload.agent.session.id)
+      }
+      // Tool-set health: `preStep` calls tools.resolve() BEFORE this waterfall,
+      // so the definitions visible to this agent right now are exactly what the
+      // coming request will offer the model. A degraded set here explains every
+      // `unknown tool` the model is about to hit, and the advice differs from a
+      // permission denial (see toolSetAlertDue / tool-recovery.md).
+      // `definitions()` is the synchronous, side-effect-free view: it does not
+      // evaluate conditional `when` predicates or need the step signal.
+      try {
+        const definitions = ctx.tools.definitions(payload.agent)
+        const health = toolSetHealth(definitions.map(definition => definition.name))
+        const state = health.ok ? 'ok' : 'degraded'
+        if (toolSetAlertDue(health, entry.toolSetState)) {
+          entry.toolSetState = state
+          entry.toolSetAlertedAt = Date.now()
+          persistHealth(payload.agent.session.id)
+          queueToButler(payload.agent.session.id, formatToolSetAlert({
+            sessionId: payload.agent.session.id,
+            missing: health.missing,
+            severity: health.severity,
+            total: health.total,
+            now: Date.now(),
+          }) + `\n工作区：${cwdOf(payload.agent.session) || 'unknown'}`)
+        } else if (health.ok && entry.toolSetState === 'degraded') {
+          // Healthy again: clear the episode so the NEXT degradation alerts.
+          entry.toolSetState = 'ok'
+          entry.toolSetAlertedAt = 0
+          persistHealth(payload.agent.session.id)
+        }
+      } catch (error) {
+        // Introspection must never break the step waterfall.
+        ctx.logger.warn('butler: tool-set health probe failed for %s: %o', payload.agent.session.id, error)
       }
       return next()
     }))
