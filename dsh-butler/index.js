@@ -27,7 +27,7 @@ import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDel
   credentialFailure, credentialState, modelErrorFromEvent, TOOL_CONVENTIONS_SECTION,
   SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
   pluginManagerGuardReason, resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
-  buildColdSessionRows, sessionTitleText, sessionTitleFromSummary } from './logic.js'
+  buildColdSessionRows, sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -403,9 +403,10 @@ export async function apply(ctx, config) {
     }
   }
 
-  // ---- Fixed per-session files: .butler/sessions/<sid8>/{handover,plan}.md ----
-  // Paths are derived only from a validated session id and a closed file enum;
-  // every resolved path is additionally checked against the workspace root.
+  // ---- Fixed per-session file: .butler/sessions/<sid8>/handover.md ----
+  // Plan.md is retired (use plan-keeper plans instead); paths are derived only
+  // from a validated session id and a closed file enum, and every resolved path
+  // is additionally checked against the workspace root.
   const sessionTitleOf = (session) => {
     try {
       const title = ctx.get('sessionTitle')?.get?.(session)?.title
@@ -417,7 +418,9 @@ export async function apply(ctx, config) {
     if (typeof workspace !== 'string' || workspace.trim().length === 0) {
       throw new Error('target session workspace is unknown; open the session first')
     }
-    if (!SESSION_FILES.includes(file)) throw new Error('`file` must be "handover" or "plan"')
+    if (!SESSION_FILES.includes(file)) {
+      throw new Error(file === 'plan' ? retiredPlanFileMessage() : '`file` must be "handover"')
+    }
     const sid8 = sessionShortId(sessionId)
     if (sid8 === undefined) {
       throw new Error(`invalid targetSessionId for session files (path traversal or unsupported characters): ${sessionId}`)
@@ -503,7 +506,7 @@ export async function apply(ctx, config) {
     await writeFile(ensured.target, next, 'utf8')
     return { ...ensured, content: next }
   }
-  /** Auto-provision both skeletons for a root agent when it is created/opened. */
+  /** Auto-provision the handover skeleton for a root agent when it is created/opened. */
   const provisionSessionFiles = async (agent) => {
     try {
       if (ctx.subagents.rootOf(agent) !== agent) return
@@ -2809,12 +2812,13 @@ export async function apply(ctx, config) {
     }))
     const offSessionFiles = ctx.tools.register(defineTool({
       name: 'butler_session_files',
-      description: 'Read or maintain the TWO fixed per-session markdown files in the target session workspace: '
-        + '`.butler/sessions/<sid8>/handover.md` and `plan.md` (sid8 = first 8 characters after `session-`). '
-        + 'write/append initialize missing files from the fixed skeleton; write replaces the file (or writes the '
+      description: 'Read or maintain the ONE fixed per-session markdown file in the target session workspace: '
+        + '`.butler/sessions/<sid8>/handover.md` (sid8 = first 8 characters after `session-`). '
+        + 'write/append initialize a missing file from the fixed skeleton; write replaces the file (or writes the '
         + 'fresh skeleton when content is omitted); append adds content at the end; read returns the current text; '
-        + 'list ensures both files exist and returns their paths and sizes. Evidence belongs in handover.md under '
-        + '## 证据 — do not create loose md files in the workspace root or .butler/evidence. '
+        + 'list ensures the file exists and returns its path and size. Plans are NOT markdown: use plan-keeper\'s '
+        + 'plan_write (session-level) or project_plan_* (workspace-level); `file: "plan"` is rejected with that hint. '
+        + 'Evidence belongs in handover.md under ## 证据 — do not create loose md files in the workspace root or .butler/evidence. '
         + 'Restricted to the registered butler session. Path traversal in targetSessionId/file is rejected; '
         + 'the target session must be live and is never auto-resumed.',
       parameters: {
@@ -2831,8 +2835,8 @@ export async function apply(ctx, config) {
         },
         file: {
           type: 'string',
-          enum: ['handover', 'plan'],
-          description: 'Which fixed file to read/write/append. Required for read/write/append; list returns both.',
+          enum: ['handover'],
+          description: 'Only handover. Required for read/write/append; list returns it. Passing "plan" is rejected: use plan_write/project_plan_*.',
         },
         content: {
           type: 'string',
@@ -2893,6 +2897,10 @@ export async function apply(ctx, config) {
         }
         const title = sessionTitleOf(target.session)
         const now = new Date()
+        if (args.file !== undefined && String(args.file) === 'plan') {
+          // Retired even for list: never silently treat a plan request as a handover request.
+          throw new Error(retiredPlanFileMessage())
+        }
         if (action === 'list') {
           const files = []
           for (const file of SESSION_FILES) {
@@ -2902,7 +2910,9 @@ export async function apply(ctx, config) {
           return { sessionId: targetSessionId, sid8, action, files }
         }
         const file = String(args.file ?? '')
-        if (!SESSION_FILES.includes(file)) throw new Error('`file` must be "handover" or "plan"')
+        if (!SESSION_FILES.includes(file)) {
+          throw new Error(file === 'plan' ? retiredPlanFileMessage() : '`file` must be "handover"')
+        }
         const location = sessionFileLocation(workspace, targetSessionId, file)
         if (action === 'read') {
           const content = await readSessionMarkdown(workspace, targetSessionId, file)
@@ -3153,7 +3163,7 @@ export async function apply(ctx, config) {
     offs.push(ctx.on('agent/created', ({ agent }) => {
       try { scanPendingQuestionEvents(agent.session, agent.session.snapshotEvents()) }
       catch (error) { ctx.logger.warn('butler: could not scan resumed questions for %s: %o', agent.session.id, error) }
-      // Every root session gets its two fixed files as soon as it exists.
+      // Every root session gets its fixed handover file as soon as it exists.
       void provisionSessionFiles(agent)
     }, { global: true }))
     offs.push(ctx.on('agent/request-error', (payload, next) => {

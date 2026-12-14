@@ -20,9 +20,9 @@ export const TOOL_CONVENTIONS_SECTION = Object.freeze({
     "- browser_run_code_unsafe 无 node 动态 import，import('node:fs') 必失败",
     '- 插件重载只能靠用户重启 DSH，不要调 `plugin_manager`',
     '## 会话文件约定',
-    '每个会话只维护两个文件，都在 `.butler/sessions/<session-id前8位>/` 下：',
+    '每个会话只维护一个文件：`.butler/sessions/<session-id前8位>/handover.md`',
     '- `handover.md` —— 交接：目标/当前状态/决策/待办/坑与失败尝试/证据',
-    '- `plan.md` —— 计划：步骤表与变更记录',
+    '- 计划不要写进 md：用 plan-keeper 的 `plan_write`（会话级）或 `project_plan_*`（工作区级）',
     '不要在工作区根目录或 `.butler/evidence/` 新建散装 md；证据写进 handover.md 的「证据」段。',
   ].join('\n'),
 })
@@ -222,8 +222,8 @@ export function formatSessionReferenceError(result, options = {}) {
   return `cannot resolve session "${result.input ?? ''}"`
 }
 
-/** The two fixed per-session markdown files. */
-export const SESSION_FILES = Object.freeze(['handover', 'plan'])
+/** The one fixed per-session markdown file. Plans live in plan-keeper, not md. */
+export const SESSION_FILES = Object.freeze(['handover'])
 
 /**
  * Safe directory segment for one session: 8 characters after removing the
@@ -238,60 +238,49 @@ export function sessionShortId(sessionId) {
 }
 
 /**
- * Fixed missing-file skeleton for handover.md or plan.md.
- * @param file - 'handover' or 'plan'.
+ * Fixed missing-file skeleton for handover.md. Plan.md is retired: per-session
+ * plans belong to plan-keeper's plan_write, workspace plans to project_plan_*.
+ * @param file - only 'handover' is supported.
  * @param info - session id, optional title, and timestamp.
- * @returns markdown text (empty string for an unknown file name).
+ * @returns markdown text (empty string for any other file name).
  */
 export function sessionFileSkeleton(file, { sessionId, title, now = new Date() } = {}) {
-  if (file !== 'handover' && file !== 'plan') return ''
+  if (file !== 'handover') return ''
   const safeTitle = String(title ?? '').replace(/\s+/g, ' ').trim() || String(sessionId ?? '未命名会话')
   const iso = new Date(now).toISOString()
-  if (file === 'handover') {
-    return [
-      `# 交接 — ${safeTitle}`,
-      `- 会话：${sessionId}`,
-      `- 更新：${iso}`,
-      '',
-      '## 目标',
-      '',
-      '## 当前状态',
-      '- 已验证：',
-      '- 未验证：',
-      '- 阻塞：',
-      '',
-      '## 关键决策',
-      '',
-      '## 待办',
-      '- [ ] ',
-      '',
-      '## 坑与失败尝试',
-      '',
-      '## 证据',
-      '',
-    ].join('\n')
-  }
   return [
-    `# 计划 — ${safeTitle}`,
+    `# 交接 — ${safeTitle}`,
     `- 会话：${sessionId}`,
     `- 更新：${iso}`,
     '',
     '## 目标',
     '',
-    '## 步骤',
-    '| # | 步骤 | 状态 | 备注 |',
-    '|---|------|------|------|',
-    '| 1 |  | ⏳ |  |',
+    '## 当前状态',
+    '- 已验证：',
+    '- 未验证：',
+    '- 阻塞：',
     '',
-    '## 变更记录',
-    `- ${iso} 创建`,
+    '## 关键决策',
+    '',
+    '## 待办',
+    '- [ ] ',
+    '',
+    '## 坑与失败尝试',
+    '',
+    '## 证据',
     '',
   ].join('\n')
 }
 
+/** Retired plan.md: explicit message pointing callers at plan-keeper. */
+export function retiredPlanFileMessage() {
+  return 'plan.md is retired: use plan-keeper\'s plan_write for session plans and project_plan_* for workspace plans '
+    + '(do not write plans into markdown). Only handover.md is managed by butler_session_files.'
+}
+
 /** Refresh the title and `- 更新：` metadata lines when they are present. */
 export function refreshSessionFileMeta(text, file, { title, now = new Date() } = {}) {
-  const heading = file === 'plan' ? '# 计划 — ' : '# 交接 — '
+  const heading = '# 交接 — '
   const safeTitle = String(title ?? '').replace(/\s+/g, ' ').trim()
   const lines = String(text ?? '').split(/\r?\n/)
   if (safeTitle.length > 0 && lines[0]?.startsWith(heading)) lines[0] = `${heading}${safeTitle}`

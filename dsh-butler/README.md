@@ -11,7 +11,7 @@
 - `butler_models`：**显示每个存活会话的代理名、状态、工作区、当前模型（provider/model）与思考强度** —— 弥补官方子代理目录不显示模型的缺口。仅限登记管家。
 - `butler_set_model`：**切换任意存活会话（lead/worker/管家自己）的模型与思考强度**。路由经 LLM 目录校验（provider 注册、model 可解析、effort 在目录内）；切换持久化、**从目标下一步骤生效**（运行中的步骤保持原模型）。省略 effort = 适配器默认（不继承旧值）。仅限登记管家。
 - `butler_goal`：**跨会话操控 goal 模式** —— 对任意存活会话执行 `get` / `create` / `edit` / `pause` / `resume` / `complete` / `block`。先 `get` 读当前 goal；其余变更内部使用当前 `id + revision` 作为官方 CAS ref。`create` 在已有非 `complete` goal 时透传 `GOAL_ALREADY_EXISTS`；无 goal 的变更透传 `GOAL_NOT_FOUND`；冷会话被拒绝并要求先 `butler_send`（绝不自动 resume）。`block` 缺 reason 时使用 `{ code: 'blocked-by-butler', message: 'Blocked by the registered butler' }`（官方要求 lower-kebab-case code）；每次成功状态变更写 `goal_audit` 表（target/action/before→after phase/ref/actor/time）。仅限登记管家。
-- `butler_session_files`：**固定两会话文件** —— 管理目标会话的 `.butler/sessions/<sid8>/handover.md`（交接：目标/当前状态/决策/待办/坑与失败尝试/证据）和 `plan.md`（步骤表与变更记录）。`action: read/write/append/list`，`file: handover/plan`；write/append 在文件缺失时按固定骨架初始化；write 省略 content 会写入新鲜骨架，提供 content 则替换文件；append 把内容加到末尾；list 会自动补齐两个骨架并返回路径/大小。目标必须 live；`targetSessionId`/文件名经过校验并做工作区路径包含检查，拒绝 `../` 穿越。仅限登记管家。
+- `butler_session_files`：**唯一固定会话文件** —— 管理目标会话的 `.butler/sessions/<sid8>/handover.md`（交接：目标/当前状态/决策/待办/坑与失败尝试/证据）。`action: read/write/append/list`，`file` 只接受 `handover`（传 `plan` 会明确报错并提示改用 plan-keeper 的 `plan_write`/`project_plan_*`，不生成也不读取 plan.md）；write/append 在文件缺失时按固定骨架初始化；write 省略 content 会写入新鲜骨架，提供 content 则替换文件；append 把内容加到末尾；list 会自动补齐并返回路径/大小。目标必须 live；`targetSessionId`/文件名经过校验并做工作区路径包含检查，拒绝 `../` 穿越。仅限登记管家。
 - `butler_set_team`：为**根会话**开启/关闭 Agent Teams（子代理会被 DSH 拒绝 `TEAM_LEAD_REQUIRED`）。在线会话原地切换；冷会话 resume→切换→**立即释放**，不会被唤醒。仅限登记管家。
 - `butler_new_session`：创建**平级的独立新会话**（不是子代理！）—— 出现在侧栏会话列表、可像普通会话一样打开对话、**不挂在管家名下**。可指定工作目录、agent preset、可选首条消息（经持久发件箱投递）。走 `ctx.sessionController.create()`，并**通过 `workspaceRegistry.create()` + `attachSession()` 把会话挂进工作区分组**（否则侧栏不可见）。仅限登记管家。
   - ⚠️ **已知缺陷（本次修复）**：此前管家被要求「开个新会话」时会误用 `subagent` 工具，结果生成的是挂在当前会话名下的子代理（侧栏显示为「N 个子智能体」），而非独立会话。现已写入角色指引：**「新会话/新对话/并行跑」一律用 `butler_new_session`，禁止用 subagent 冒充**；subagent 只用于用户不需要单独打开的委派子任务。
@@ -27,7 +27,7 @@
 
 插件挂载时在**全局 system prompt 层**注册 `butler:conventions` 段（order `9200`，早于管家角色段 `9300`）。它适用于**所有工作区、所有会话、所有 agent**，不依赖某个工作区的 `AGENTS.md`（后者保留，作为双保险，不冲突）。
 
-段内容（当前共 452 字符）：
+段内容（当前共 500 字符）：
 
 ```
 ## 工具使用边界
@@ -37,9 +37,9 @@
 - browser_run_code_unsafe 无 node 动态 import，import('node:fs') 必失败
 - 插件重载只能靠用户重启 DSH，不要调 `plugin_manager`
 ## 会话文件约定
-每个会话只维护两个文件，都在 `.butler/sessions/<session-id前8位>/` 下：
+每个会话只维护一个文件：`.butler/sessions/<session-id前8位>/handover.md`
 - `handover.md` —— 交接：目标/当前状态/决策/待办/坑与失败尝试/证据
-- `plan.md` —— 计划：步骤表与变更记录
+- 计划不要写进 md：用 plan-keeper 的 `plan_write`（会话级）或 `project_plan_*`（工作区级）
 不要在工作区根目录或 `.butler/evidence/` 新建散装 md；证据写进 handover.md 的「证据」段。
 ```
 
@@ -84,7 +84,7 @@
 - `goal_audit/` — goal 控制的持久审计记录
 
 工作区内的会话文件：
-- `<workspace>/.butler/sessions/<sid8>/handover.md`、`plan.md` — 每个会话唯一的交接/计划文件（`sid8` = 去掉 `session-` 后的前 8 位）。
+- `<workspace>/.butler/sessions/<sid8>/handover.md` — 每个会话唯一的交接文件（`sid8` = 去掉 `session-` 后的前 8 位）。会话级计划用 plan-keeper 的 `plan_write`，工作区级计划用 `project_plan_*`；旧 `plan.md` 已迁为 `_archived-plan.md`（只归档不删除，历史内容已并入 handover 证据段）。
 - `.butler/evidence/_archived-2026-12-14/` — 旧散装证据的只读归档（原内容已并入对应 handover 的「证据」段）。
 
 ## 限制
