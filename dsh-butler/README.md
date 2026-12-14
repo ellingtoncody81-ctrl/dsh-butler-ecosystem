@@ -4,9 +4,9 @@
 
 ## 功能
 
-- **登记（无工具，仅命令）**：管家身份**只能**由用户在目标会话输入 `/butler` 建立或接管；模型侧**没有** `butler_register` 工具，任何会话都无法自封或抢占。接管时会向被顶替的旧管家投递一条 `[Butler handover]` 通知，说明其权限已失效、不要重新登记。
+- **登记（无工具，仅命令）**：管家身份**只能**由用户在目标会话输入 `/butler` 建立或接管；模型侧**没有** `butler_register` 工具，任何会话都无法自封或抢占。接管时会向被顶替的旧管家投递一条 `[Butler handover]` 通知，说明其权限已失效、不要重新登记。官方 fork 会保留源会话 live：若注册管家仍是 live，但调用方是**已校验的 seed-fork**（`isSeeded` + 继承事件前缀指纹匹配），管家身份会自动迁移到该 fork（旧管家 live 也不阻塞）；普通同工作区会话仍会被拒绝，防止身份抢占事故复发。
 - `butler_report`：全局进展汇总 —— 所有工作区项目计划（读 plan-keeper 的 `plan_keeper` 存储域）、存活会话及状态、健康标记、发件箱待投递/失败消息。**仅限登记管家会话调用**（guard 硬拒绝）。每个 live 会话附一行 `handover: <当前状态摘要>`（读取该会话的 `.butler/sessions/<sid8>/handover.md` 的「当前状态」段；没有文件或内容为空时显示 `—`）。
-- `butler_send`：把**自包含简报**投递给任意会话（不限子代理树）。**仅限登记管家会话调用**。持久发件箱 + 两阶段投递：先持久化投递意图，再 steer（目标存活时秒级入队、在其下一步骤边界进入上下文；冷会话打开后送达），再持久化结果。崩溃恢复为至少一次投递，**重试上限 3 次**后标记 failed；消息前缀带短 id（`[Butler brief #xxxxxxxx]`）供接收方去重。`delivered` = 已投入对方收件箱，不等于对方已读。已投递记录保留 7 天。可选 `attachHandover: true` 会把目标会话 handover.md 全文（截断到 4000 字符）附在简报尾部。
+- `butler_send`：把**自包含简报**投递给任意会话（不限子代理树）。**仅限登记管家会话调用**。`targetSessionId` 接受完整 id 或唯一前缀（例如 8 位短 id）；投递前通过官方 `sessionQuery`/`sessionPersistence`/`workspaceRegistry` 索引校验会话必须存在（live 或 cold 持久化）：不存在→立即报错并给出候选，歧义前缀→报错列候选，**绝不把猜错的 id 写进 outbox**。持久发件箱 + 两阶段投递：先持久化投递意图，再 steer（目标存活时秒级入队、在其下一步骤边界进入上下文；冷会话会先 resume 仅加载再投递），再持久化结果。崩溃恢复为至少一次投递，**重试上限 3 次**后标记 failed；消息前缀带短 id（`[Butler brief #xxxxxxxx]`）供接收方去重。**`delivered` = 已投入对方收件箱，不等于已消费/已执行**；返回文案明确写 `NOT yet consumed`。只有目标轮次**完成**（`turn/end completed/max-tokens`）才标记 `consumedAt`；若轮次中止或会话转 cold 时 brief 尚未消费，会转回 `pending` 重投（尝试上限后标 failed 并记录 `failureReason`/`failureDetail`，可读如 `unknown session id`）。新产生的消息带 `lifecycleTracked: true`；插件重启时未确认消费的 tracked 记录也会重新入 pending，避免进程在异步 requeue 前退出造成丢失（旧的无标记投递记录不会被重放）。已投递记录保留 7 天。可选 `attachHandover: true` 会把目标会话 handover.md 全文（截断到 4000 字符）附在简报尾部。所有其他接受 `targetSessionId`/会话 id 的 `butler_*` 工具也使用同一套存在性校验与前缀解析。
 - **健康哨兵（持久化）**：观察模型请求失败等事件，计数与停滞基线落盘（重启不丢）。同一会话连续 N 次模型错误（默认 3）→ 告警管家；同时监听 `turn/end`（`reason.kind=error`）和 `assistant/attempt` 的流错误 finish chunk，补齐不经过 `agent/request-error` 的 `PI_AI_ERROR` 等中断告警；按 turn 去重、连续失败 turn 逐个告警，并区分上游流中断/服务端 500/缺凭据/不支持的模型名。**长轮次提醒**：一个会话的**当前轮**运行超过 stallMinutes（默认 15）→ 向管家发一条**提醒（非命令）**，提示先查进展迹象再判断，**不得仅因超时要求目标会话停工或收轮**（每轮只提醒一次，新轮次重新武装）。计时基准是**本轮开始时间**，会话从空闲转为运行时重置 —— 轮次之间的空闲时间不会被误算成运行时长。
 - `butler_models`：**显示每个存活会话的代理名、状态、工作区、当前模型（provider/model）与思考强度** —— 弥补官方子代理目录不显示模型的缺口。仅限登记管家。
 - `butler_set_model`：**切换任意存活会话（lead/worker/管家自己）的模型与思考强度**。路由经 LLM 目录校验（provider 注册、model 可解析、effort 在目录内）；切换持久化、**从目标下一步骤生效**（运行中的步骤保持原模型）。省略 effort = 适配器默认（不继承旧值）。仅限登记管家。
@@ -78,7 +78,7 @@
 
 `$DSH_HOME/storages/butler/`：
 - `global.json` — 当前登记管家与其登记时间
-- `outbox/` — 简报与提醒消息（含投递状态、尝试次数；已投递保留 7 天）
+- `outbox/` — 简报与提醒消息（含投递状态、尝试次数、`targetInput`、`lifecycleTracked`、`deliveredAt`/`consumedAt`、`requeuedAt`/`requeueReason`、`failureReason`/`failureDetail`；已投递保留 7 天）
 - `question_audit/` — 普通卡代答的目标/答题会话与调用 ID、时间、裁决状态；先持久化 `attempted` 再提交，`waterfall-resolved` 不替代目标结果。
 - `health/` — 每个会话的健康记录（错误计数、本轮开始时间、停滞标记），**持久化，重启不丢**
 - `goal_audit/` — goal 控制的持久审计记录
@@ -94,8 +94,10 @@
 - 投递为**至少一次**语义：崩溃恢复可能重投（上限 3 次），接收方可按前缀短 id 去重；`delivered` 不等于对方已读/已执行。
 - 长轮次提醒是**信息**不是命令：管家角色指引要求先看进展迹象（近期工具调用、新事件、项目步骤推进），只有观察到重复失败或完全无进展才考虑纠偏，且必须说明看到的证据；不得仅因超时催停。
 - `butler_report` 的会话行会标注该会话**自己的会话计划目标**（若有）以及「工作区与其他会话共享」，避免同一工作目录下的并行任务被误认为同一个项目。
-- 冷会话的简报要等该会话被打开后才投递（投递轮不主动拉起冷会话）。
-- `butler_send/report/models/set_model/set_team/new_session` 由 guard 硬限定登记管家；**登记只能由用户 `/butler` 完成**（无模型侧登记工具）。
+- 冷会话的简报会在投递轮由插件 `ctx.agents.resume()` 仅加载（不跑轮次、不调模型）后投递；resume 得到的 handle 保存在 `warmed` 中直到插件卸载，失败/卸载时释放，避免会话反复出现又消失。
+- **冷会话侧栏可见性是官方客户端缺陷（非本插件造成）**：Host 的 `session.list`/`sessionQuery` 包含 cold 持久化会话，但官方 `dsh-api-session-controller` 在 `session/disposed` 时发出 `api-session/removed`，其 client manager 对非 subagent 直接移除列表行，而不是降级为 `agentAvailable:false`；因此会话转 cold（或 warmed handle 被释放）后可能从侧栏消失，直到下一次完整 list 刷新/重新 added。详见本会话 handover 的证据与源码行号。
+- `butler_send/report/models/set_model/set_team/new_session/archive/restore/answer_question/compact/repair_tools/goal/session_files` 由 guard 硬限定登记管家；**登记只能由用户 `/butler` 完成**（无模型侧登记工具）。
+- 所有接受会话 id 的 `butler_*` 工具都会先解析（完整 id/唯一前缀）并确认会话存在（live 或持久化）；不存在的 id 立即报错并给出候选，歧义前缀列出候选。解析数据优先来自官方 `sessionQuery.listSessions`，回退 `sessionPersistence`、`workspaceRegistry` 与 live agents。
 - 模型切换仅对**存活**会话有效（冷会话先打开再切）；从目标下一步骤生效，运行中的步骤不变；省略思考强度=适配器默认，不继承旧值。
 - 官方子代理目录 UI 本身仍不显示模型（本插件通过 butler_models/汇报提供该信息；目录行内显示需另行 UI 扩展）。
 - **一个工作区只有一份项目计划**：同一目录下的多个会话共享同一份计划，整表写会覆盖旧计划。管家角色指引要求写前确认目录、不覆盖他人计划；报告会标注「工作区与其他会话共享」。彻底隔离需 plan-keeper 支持按 `projectId` 关联（尚未实现）。

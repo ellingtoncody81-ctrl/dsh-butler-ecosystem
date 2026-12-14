@@ -25,7 +25,7 @@ import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDel
   errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer,
   credentialFailure, credentialState, modelErrorFromEvent, TOOL_CONVENTIONS_SECTION,
   SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
-  pluginManagerGuardReason } from './logic.js'
+  pluginManagerGuardReason, resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -67,6 +67,7 @@ const MAX_BRIEF = 8000
 const REPORT_CHAR_BUDGET = 12000
 const MAX_PROJECTS_IN_REPORT = 20
 const MAX_SESSIONS_IN_REPORT = 30
+const MAX_ATTEMPTS = 3
 
 const outboxRecordSchema = zod.object({
   id: zod.string(),
@@ -79,6 +80,18 @@ const outboxRecordSchema = zod.object({
   dedupeKey: zod.string().optional(),
   attempts: zod.number().optional(),
   deliveredAt: zod.number().optional(),
+  /** Original user/butler input when a short prefix resolved to targetSessionId. */
+  targetInput: zod.string().optional(),
+  /** New records track delivered/consumed lifecycle across restarts. */
+  lifecycleTracked: zod.boolean().optional(),
+  /** Set once a completed target turn consumed the delivered brief. */
+  consumedAt: zod.number().optional(),
+  /** Set when an aborted/cold turn put an unconsumed brief back to pending. */
+  requeuedAt: zod.number().optional(),
+  requeueReason: zod.string().optional(),
+  /** Human-readable failure classification and detail for failed deliveries. */
+  failureReason: zod.string().optional(),
+  failureDetail: zod.string().optional(),
 })
 
 const watchRecordSchema = zod.object({
@@ -241,6 +254,98 @@ export async function apply(ctx, config) {
   ctx.effect(() => () => domain.close())
   const outbox = domain.table('outbox')
   const healthTable = domain.table('health')
+
+  // ---- Brief delivery lifecycle: delivered != consumed ----
+  // Outbox 'delivered' only means the text was steered into the target inbox.
+  // A COMPLETED turn consumes the briefs delivered since the previous turn end;
+  // if a turn aborts or the session is disposed while briefs are still
+  // unconsumed, put them back to pending so the next warm/open delivers them
+  // again instead of silently losing the task.
+  const briefTurnEndAt = new Map()
+  const outboxRowsForTarget = (sessionId) => [...outbox.keys()]
+    .map(key => outbox.get(key))
+    .filter(message => message && message.targetSessionId === sessionId)
+  const markDeliveredConsumed = async (sessionId, previousEnd, now) => {
+    for (const message of outboxRowsForTarget(sessionId)) {
+      if (message.status !== 'delivered' || message.consumedAt !== undefined) continue
+      const deliveredAt = Number(message.deliveredAt) || 0
+      if (deliveredAt <= previousEnd || deliveredAt > now) continue
+      await outbox.update(message.id, current =>
+        current.status === 'delivered' && current.consumedAt === undefined
+          ? { ...current, consumedAt: now } : current)
+    }
+  }
+  const requeueDelivered = async (sessionId, reason, previousEnd) => {
+    const now = Date.now()
+    for (const message of outboxRowsForTarget(sessionId)) {
+      if (message.status !== 'delivered' || message.consumedAt !== undefined) continue
+      const deliveredAt = Number(message.deliveredAt) || 0
+      if (previousEnd !== undefined && (deliveredAt <= previousEnd || deliveredAt > now)) continue
+      await outbox.update(message.id, current => {
+        if (current.status !== 'delivered' || current.consumedAt !== undefined) return current
+        const attempts = Number(current.attempts) || 0
+        if (attempts >= MAX_ATTEMPTS) {
+          return {
+            ...current,
+            status: 'failed',
+            failureReason: 'delivery lost when session went cold',
+            failureDetail: reason,
+          }
+        }
+        return { ...current, status: 'pending', requeuedAt: now, requeueReason: reason }
+      })
+    }
+  }
+  const inspectBriefTurnEvent = (session, event) => {
+    if (event?.type !== 'turn/end') return
+    const sessionId = session.id
+    const now = Number(event.time) || Date.now()
+    const previousEnd = briefTurnEndAt.get(sessionId) ?? 0
+    briefTurnEndAt.set(sessionId, now)
+    const reason = event.data?.reason ?? event.reason
+    if (reason?.kind === 'completed' || reason?.kind === 'max-tokens') {
+      void markDeliveredConsumed(sessionId, previousEnd, now).catch(error =>
+        ctx.logger.warn('butler: could not mark delivered briefs consumed for %s: %o', sessionId, error))
+      return
+    }
+    if (reason?.kind === 'aborted') {
+      const why = `turn aborted (${reason.reason?.kind ?? 'aborted'}) before the brief completed`
+      void requeueDelivered(sessionId, why, previousEnd).catch(error =>
+        ctx.logger.warn('butler: could not requeue unconsumed briefs for %s: %o', sessionId, error))
+    }
+  }
+
+  // A process/plugin restart can interrupt the async requeue in the disposed
+  // handler above. Re-arm any lifecycle-tracked brief that was still marked
+  // delivered (not consumed) at activation; older records without the marker
+  // are left alone so pre-existing history is not replayed as new work.
+  const requeueUnconfirmedOnRestart = async () => {
+    for (const key of [...outbox.keys()]) {
+      const message = outbox.get(key)
+      if (!message || message.status !== 'delivered' || message.consumedAt !== undefined
+        || message.lifecycleTracked !== true) continue
+      await outbox.update(key, current => {
+        if (current.status !== 'delivered' || current.consumedAt !== undefined) return current
+        const attempts = Number(current.attempts) || 0
+        if (attempts >= MAX_ATTEMPTS) {
+          return {
+            ...current,
+            status: 'failed',
+            failureReason: 'delivery lost before shutdown',
+            failureDetail: 'plugin restarted before delivery was confirmed consumed',
+          }
+        }
+        return {
+          ...current,
+          status: 'pending',
+          requeuedAt: Date.now(),
+          requeueReason: 'plugin restarted before delivery was confirmed consumed',
+        }
+      }).catch(error => ctx.logger.warn('butler: could not requeue delivered brief %s on startup: %o', key, error))
+    }
+  }
+  void requeueUnconfirmedOnRestart().catch(error =>
+    ctx.logger.warn('butler: could not reconcile delivered briefs on startup: %o', error))
 
   // Cold-target waking: a resumed session is kept live so it stays visible in
   // the sidebar and can be opened at any time. Resuming loads the session but
@@ -412,6 +517,129 @@ export async function apply(ctx, config) {
     }
   }
 
+  // ---- Session reference resolution (every targetSessionId-taking tool) ----
+  // Prefer the official logical corpus (sessionQuery), with sessionPersistence,
+  // the workspace registry, and live agents as fallbacks/enrichment. A guessed
+  // id is never queued: resolution happens before any action or outbox write.
+  const collectSessionIndex = async (signal) => {
+    const map = new Map()
+    const add = (entry) => {
+      if (!entry || typeof entry.id !== 'string' || entry.id.length === 0) return
+      const existing = map.get(entry.id)
+      if (existing === undefined) {
+        map.set(entry.id, {
+          id: entry.id,
+          cwd: typeof entry.cwd === 'string' ? entry.cwd : '',
+          workspace: typeof entry.workspace === 'string' ? entry.workspace : '',
+          title: typeof entry.title === 'string' ? entry.title : undefined,
+          live: entry.live === true,
+          persisted: entry.persisted === true,
+          listed: entry.listed === true,
+          archived: entry.archived === true,
+        })
+        return
+      }
+      if (!existing.cwd && typeof entry.cwd === 'string' && entry.cwd.length > 0) existing.cwd = entry.cwd
+      if (!existing.workspace && typeof entry.workspace === 'string' && entry.workspace.length > 0) existing.workspace = entry.workspace
+      if (!existing.title && typeof entry.title === 'string' && entry.title.length > 0) existing.title = entry.title
+      existing.live = existing.live || entry.live === true
+      existing.persisted = existing.persisted || entry.persisted === true
+      existing.listed = existing.listed || entry.listed === true
+      existing.archived = existing.archived || entry.archived === true
+    }
+    let queryWorked = false
+    try {
+      const query = ctx.get('sessionQuery')
+      if (typeof query?.listSessions === 'function') {
+        const records = await query.listSessions(signal)
+        for (const record of records ?? []) {
+          const header = record?.header
+          if (!header || typeof header.id !== 'string' || header.id.length === 0) continue
+          add({
+            id: header.id,
+            cwd: typeof header.cwd === 'string' ? header.cwd : '',
+            title: typeof header.title === 'string' ? header.title : undefined,
+            live: record.live === true,
+            persisted: record.persisted === true,
+          })
+        }
+        queryWorked = true
+      }
+    } catch (error) {
+      ctx.logger.warn('butler: sessionQuery.listSessions failed; using fallback session sources: %o', error)
+    }
+    if (!queryWorked) {
+      try {
+        const persistence = ctx.get('sessionPersistence')
+        if (typeof persistence?.list === 'function') {
+          const snapshots = await persistence.list(signal)
+          for (const snapshot of snapshots ?? []) {
+            const header = snapshot?.header
+            if (!header || typeof header.id !== 'string' || header.id.length === 0) continue
+            add({
+              id: header.id,
+              cwd: typeof header.cwd === 'string' ? header.cwd : '',
+              title: typeof header.title === 'string' ? header.title : undefined,
+              persisted: true,
+            })
+          }
+        }
+      } catch (error) {
+        ctx.logger.warn('butler: sessionPersistence.list failed: %o', error)
+      }
+    }
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      const workspaces = typeof registry?.list === 'function' ? registry.list() : []
+      for (const workspace of workspaces ?? []) {
+        for (const id of workspace.sessionIds ?? []) {
+          add({
+            id,
+            workspace: typeof workspace.path === 'string' ? workspace.path : '',
+            listed: true,
+          })
+        }
+      }
+      for (const id of registry?.archivedSessionIds ?? []) add({ id, archived: true, listed: true })
+    } catch (error) {
+      ctx.logger.warn('butler: workspaceRegistry.list failed while indexing sessions: %o', error)
+    }
+    try {
+      for (const agent of ctx.agents.list()) {
+        add({ id: agent.session.id, cwd: cwdOf(agent.session), live: true })
+      }
+    } catch (error) {
+      ctx.logger.warn('butler: agents.list failed while indexing sessions: %o', error)
+    }
+    for (const entry of map.values()) {
+      if (!entry.workspace && entry.cwd) entry.workspace = entry.cwd
+    }
+    return [...map.values()]
+  }
+
+  /**
+   * Resolve a full session id or unique prefix against the live+persisted
+   * catalogue. Throws an actionable error with candidates on a miss/ambiguity.
+   * @returns {{ requestedSessionId, sessionId, session, resolvedFrom, liveAgent }}
+   */
+  const resolveTargetSession = async (input, { signal } = {}) => {
+    const raw = String(input ?? '').trim()
+    if (raw.length === 0) throw new Error('`targetSessionId` must be a non-empty string')
+    if (sessionShortId(raw) === undefined) {
+      throw new Error(`invalid targetSessionId (path traversal or unsupported characters): ${raw}`)
+    }
+    const sessions = await collectSessionIndex(signal)
+    const result = resolveSessionReference(raw, sessions)
+    if (!result.ok) throw new Error(formatSessionReferenceError(result))
+    return {
+      requestedSessionId: raw,
+      sessionId: result.session.id,
+      session: result.session,
+      resolvedFrom: result.resolvedFrom,
+      liveAgent: ctx.agents.get(result.session.id),
+    }
+  }
+
   /**
    * Check whether a provider route currently has usable credentials. Reads the
    * route's declared apiKeyEnv/nativeAuth from the live settings + LLM
@@ -546,6 +774,7 @@ export async function apply(ctx, config) {
         kind: 'alert',
         createdAt: Date.now(),
         status: 'pending',
+        lifecycleTracked: true,
         ...(dedupeKey === undefined ? {} : { dedupeKey }),
       })
       if (dedupeKey !== undefined && resolvedQuestionAlerts.has(dedupeKey)) await cancelQuestionAlert(id)
@@ -874,8 +1103,17 @@ export async function apply(ctx, config) {
           lines.push(`- pending ${message.kind} -> ${message.targetSessionId}: ${truncate(message.text, 100)}`)
         }
         if (pending.length > 10) lines.push(`…${pending.length - 10} more pending messages.`)
-        lines.push('delivered = queued into the target inbox; it enters the target model context at its next step boundary. '
-          + 'Pending messages deliver when the target session is live; cold sessions receive them after opening.')
+        for (const message of failed.slice(-10).reverse()) {
+          const requested = message.targetInput && message.targetInput !== message.targetSessionId
+            ? ` (requested ${message.targetInput})` : ''
+          const reason = message.failureReason || 'delivery failed'
+          const detail = message.failureDetail || message.text || ''
+          lines.push(`- failed ${message.kind} -> ${message.targetSessionId}${requested}: ${reason} — ${truncate(String(detail), 120)}`)
+        }
+        if (failed.length > 10) lines.push(`…${failed.length - 10} older failed messages omitted.`)
+        lines.push('delivered = queued into the target inbox, NOT consumed yet; it enters the target model context at its next step boundary '
+          + 'and is marked consumed only when the target turn completes. Pending messages deliver when the target is live; '
+          + 'cold targets are resumed (load only) for delivery. A brief left unconsumed by an aborted/disposed turn returns to pending.')
 
         let report = lines.join('\n')
         if (report.length > REPORT_CHAR_BUDGET) {
@@ -891,12 +1129,14 @@ export async function apply(ctx, config) {
         + 'Restricted to the registered butler session. '
         + 'The durable outbox queues it within seconds; it enters the target\'s context at its next step boundary '
         + '(a long-running step delays this). A cold target receives it after its session is opened. Write self-contained '
-        + 'briefs: the target does not share this conversation. Get target session ids from butler_report.',
+        + 'briefs: the target does not share this conversation. Get target session ids from butler_report. '
+        + 'targetSessionId accepts a full id or a unique prefix (for example the 8-character short id); an unknown/ambiguous '
+        + 'id is rejected immediately with candidates and is never queued. "delivered" means queued into the target inbox, NOT consumed.',
       parameters: {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id of the target (from butler_report).',
+          description: 'Full session id or unique prefix (8-character short id is enough when unique). Resolved before queueing.',
         },
         text: {
           type: 'string',
@@ -915,28 +1155,36 @@ export async function apply(ctx, config) {
           properties: {
             messageId: { type: 'string', required: true },
             targetSessionId: { type: 'string', required: true },
+            requestedTargetSessionId: { type: 'string' },
             delivery: { type: 'string', required: true },
             handoverAttached: { type: 'boolean' },
           },
         },
         render: (_args, value) => [{
           type: 'text',
-          text: `Brief ${value.messageId} queued for ${value.targetSessionId}: ${value.delivery}`
+          text: `Brief ${value.messageId} queued for ${value.targetSessionId}`
+            + (value.requestedTargetSessionId && value.requestedTargetSessionId !== value.targetSessionId
+              ? ` (resolved from ${value.requestedTargetSessionId})` : '')
+            + `: ${value.delivery}`
             + (value.handoverAttached ? ' (handover.md attached at ≤4000 chars)' : ''),
         }],
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const targetSessionId = args.targetSessionId.trim()
+        const requestedTargetSessionId = String(args.targetSessionId ?? '').trim()
         const text = args.text.trim()
-        if (!targetSessionId) throw new Error('invalid brief: `targetSessionId` must be a non-empty string')
+        if (!requestedTargetSessionId) throw new Error('invalid brief: `targetSessionId` must be a non-empty string')
         if (!text) throw new Error('invalid brief: `text` must be a non-empty string')
         if (text.length > MAX_BRIEF) throw new Error(`invalid brief: \`text\` exceeds ${MAX_BRIEF} characters`)
+        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
         let handoverAttached = false
         let body = text
         if (args.attachHandover === true) {
-          const liveTarget = ctx.agents.get(targetSessionId)
-          const workspace = liveTarget === undefined ? '' : cwdOf(liveTarget.session)
+          const liveTarget = resolved.liveAgent
+          const workspace = liveTarget !== undefined
+            ? cwdOf(liveTarget.session)
+            : (resolved.session.cwd || resolved.session.workspace || '')
           if (workspace) {
             try {
               const handover = await readSessionMarkdown(workspace, targetSessionId, 'handover')
@@ -956,19 +1204,22 @@ export async function apply(ctx, config) {
         await outbox.put(id, {
           id,
           targetSessionId,
+          targetInput: requestedTargetSessionId,
           fromSessionId: exec.agent ? exec.agent.session.id : '',
           text: body,
           kind: 'brief',
           createdAt: Date.now(),
           status: 'pending',
+          lifecycleTracked: true,
         })
-        const live = ctx.agents.get(targetSessionId) !== undefined
+        const live = resolved.liveAgent !== undefined
         return {
           messageId: id,
           targetSessionId,
+          ...(requestedTargetSessionId === targetSessionId ? {} : { requestedTargetSessionId }),
           delivery: live
-            ? 'target is live; queued within seconds, enters its context at its next step boundary (a long-running step delays this).'
-            : 'target is cold; delivers after its session is opened.',
+            ? 'queued for delivery — NOT yet consumed; target is live and will receive it at its next step boundary (a long-running step delays this).'
+            : 'queued for delivery — NOT yet consumed; target is cold and will be resumed/delivered after it is opened or warmed.',
           handoverAttached,
         }
       },
@@ -1109,7 +1360,7 @@ export async function apply(ctx, config) {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id of the target (from butler_models/butler_report). Must be live.',
+          description: 'Full session id or unique prefix of the target (from butler_models/butler_report). Must be live.',
         },
         provider: { type: 'string', required: true, description: 'Registered LLM provider id.' },
         model: { type: 'string', required: true, description: 'Exact model id advertised by that provider.' },
@@ -1157,14 +1408,16 @@ export async function apply(ctx, config) {
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const targetSessionId = args.targetSessionId.trim()
+        const requestedTargetSessionId = String(args.targetSessionId ?? '').trim()
         const provider = args.provider.trim()
         const model = args.model.trim()
         const effort = args.reasoningEffort === undefined ? undefined : args.reasoningEffort.trim()
-        if (!targetSessionId || !provider || !model) {
+        if (!requestedTargetSessionId || !provider || !model) {
           throw new Error('targetSessionId, provider, and model must be non-empty strings')
         }
-        const target = ctx.agents.get(targetSessionId)
+        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
+        const target = resolved.liveAgent ?? ctx.agents.get(targetSessionId)
         if (!target) throw new Error(`target session ${targetSessionId} is not live; open it first, then switch`)
         const llm = ctx.get('llm')
         if (llm === undefined) throw new Error('the llm service is unavailable; cannot validate routes')
@@ -1217,7 +1470,7 @@ export async function apply(ctx, config) {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id of the target root session (from butler_report/butler_models).',
+          description: 'Full session id or unique prefix of the target root session (from butler_report/butler_models).',
         },
         enabled: { type: 'boolean', required: true, description: 'true to enable Agent Teams, false to disable.' },
       },
@@ -1241,12 +1494,14 @@ export async function apply(ctx, config) {
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const targetSessionId = args.targetSessionId.trim()
-        if (!targetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const requestedTargetSessionId = String(args.targetSessionId ?? '').trim()
+        if (!requestedTargetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
         const teams = ctx.get('agentTeams')
         if (teams === undefined) throw new Error('the Agent Teams service is unavailable; mount @deepseek-ai/dsh-agent-team')
         const enabled = args.enabled
-        const live = ctx.agents.get(targetSessionId)
+        const live = resolved.liveAgent ?? ctx.agents.get(targetSessionId)
         if (live !== undefined) {
           const previous = teams.isEnabled(live)
           await teams.setEnabled(live, enabled, exec.signal)
@@ -1370,6 +1625,7 @@ export async function apply(ctx, config) {
             createdAt: Date.now(),
             status: 'pending',
             attempts: 0,
+            lifecycleTracked: true,
           }).catch(error => ctx.logger.warn('butler: could not queue opening message: %o', error))
         }
         return {
@@ -1390,7 +1646,7 @@ export async function apply(ctx, config) {
         + 'workspace.json. A session that is RUNNING or otherwise active is REFUSED with the reason — it is never '
         + 'silently interrupted. Use butler_restore_session to bring it back.',
       parameters: {
-        sessionId: { type: 'string', required: true, description: 'Session id to archive (from butler_report).' },
+        sessionId: { type: 'string', required: true, description: 'Full session id or unique prefix to archive (from butler_report).' },
       },
       output: {
         schema: {
@@ -1409,13 +1665,15 @@ export async function apply(ctx, config) {
         }],
       },
       isConcurrencySafe: () => false,
-      async execute(args) {
+      async execute(args, exec) {
         const registry = ctx.get('workspaceRegistry')
         if (registry === undefined) {
           throw new Error('workspaceRegistry is unavailable; cannot archive sessions in this deployment')
         }
-        const sessionId = args.sessionId.trim()
-        if (!sessionId) throw new Error('`sessionId` must be a non-empty string')
+        const requestedSessionId = String(args.sessionId ?? '').trim()
+        if (!requestedSessionId) throw new Error('`sessionId` must be a non-empty string')
+        const resolved = await resolveTargetSession(requestedSessionId, { signal: exec?.signal })
+        const sessionId = resolved.sessionId
         const wasArchived = registry.archivedSessionIds.includes(sessionId)
         try {
           // stopActivity is deliberately NOT set: an active session must be
@@ -1438,7 +1696,7 @@ export async function apply(ctx, config) {
       description: 'Restore an archived session so it reappears in the sidebar under its original workspace group. '
         + 'Restricted to the registered butler session. Uses the official workspace registry.',
       parameters: {
-        sessionId: { type: 'string', required: true, description: 'Archived session id (see butler_list_archived).' },
+        sessionId: { type: 'string', required: true, description: 'Archived session id or unique prefix (see butler_list_archived).' },
       },
       output: {
         schema: {
@@ -1457,13 +1715,15 @@ export async function apply(ctx, config) {
         }],
       },
       isConcurrencySafe: () => false,
-      async execute(args) {
+      async execute(args, exec) {
         const registry = ctx.get('workspaceRegistry')
         if (registry === undefined) {
           throw new Error('workspaceRegistry is unavailable; cannot restore sessions in this deployment')
         }
-        const sessionId = args.sessionId.trim()
-        if (!sessionId) throw new Error('`sessionId` must be a non-empty string')
+        const requestedSessionId = String(args.sessionId ?? '').trim()
+        if (!requestedSessionId) throw new Error('`sessionId` must be a non-empty string')
+        const resolved = await resolveTargetSession(requestedSessionId, { signal: exec?.signal })
+        const sessionId = resolved.sessionId
         const wasArchived = registry.archivedSessionIds.includes(sessionId)
         await registry.unarchiveSession(sessionId)
         return { sessionId, restored: wasArchived }
@@ -1608,7 +1868,7 @@ export async function apply(ctx, config) {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id whose pending question should be answered (from butler_report).',
+          description: 'Full session id or unique prefix whose pending question should be answered (from butler_report).',
         },
         answer: {
           type: 'string',
@@ -1664,10 +1924,12 @@ export async function apply(ctx, config) {
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const sessionId = args.targetSessionId.trim()
-        if (!sessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const requestedSessionId = String(args.targetSessionId ?? '').trim()
+        if (!requestedSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const resolved = await resolveTargetSession(requestedSessionId, { signal: exec?.signal })
+        const sessionId = resolved.sessionId
         const service = ctx.get('userQuestions')
-        const agent = ctx.agents.get(sessionId)
+        const agent = resolved.liveAgent ?? ctx.agents.get(sessionId)
         if (agent === undefined) throw new Error(`session ${sessionId} is not live; wake it first with butler_send`)
         // Pending questions are read from TWO sources, because neither alone is
 // complete:
@@ -1849,7 +2111,7 @@ export async function apply(ctx, config) {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id to compact (from butler_report). Must be idle, not the calling session.',
+          description: 'Full session id or unique prefix to compact (from butler_report). Must be idle, not the calling session.',
         },
       },
       output: {
@@ -1887,8 +2149,10 @@ export async function apply(ctx, config) {
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const targetSessionId = String(args.targetSessionId || '').trim()
-        if (!targetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const requestedTargetSessionId = String(args.targetSessionId || '').trim()
+        if (!requestedTargetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
         const compaction = ctx.get('compaction')
         const ownSessionId = exec.agent === undefined ? undefined : exec.agent.session.id
         // Resolve the target: prefer a live agent, otherwise resume (load only —
@@ -2008,7 +2272,7 @@ export async function apply(ctx, config) {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id to repair (from butler_report or a tool-set health alert).',
+          description: 'Full session id or unique prefix to repair (from butler_report or a tool-set health alert).',
         },
         force: {
           type: 'boolean',
@@ -2041,10 +2305,13 @@ export async function apply(ctx, config) {
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const targetSessionId = String(args.targetSessionId || '').trim()
+        const requestedTargetSessionId = String(args.targetSessionId || '').trim()
+        if (!requestedTargetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
         const force = args.force === true
         const ownSessionId = exec.agent === undefined ? undefined : exec.agent.session.id
-        const live = ctx.agents.get(targetSessionId)
+        const live = resolved.liveAgent ?? ctx.agents.get(targetSessionId)
         const wasRunning = live !== undefined && live.status === 'running'
         // What is missing right now, measured the same way the health sentinel does.
         const missingOf = (agent) => {
@@ -2282,7 +2549,7 @@ export async function apply(ctx, config) {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id whose goal is controlled (from butler_report/butler_models). Must be live.',
+          description: 'Full session id or unique prefix whose goal is controlled (from butler_report/butler_models). Must be live.',
         },
         action: {
           type: 'string',
@@ -2350,15 +2617,17 @@ export async function apply(ctx, config) {
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const targetSessionId = String(args.targetSessionId ?? '').trim()
-        if (!targetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const requestedTargetSessionId = String(args.targetSessionId ?? '').trim()
+        if (!requestedTargetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
         const action = String(args.action ?? '')
         if (!['get', 'create', 'edit', 'pause', 'resume', 'complete', 'block'].includes(action)) {
           throw new Error('`action` must be one of get, create, edit, pause, resume, complete, block')
         }
         const goals = ctx.get('goals')
         if (goals === undefined) throw new Error('the goals service is unavailable; cannot control goal mode in this deployment')
-        const target = ctx.agents.get(targetSessionId)
+        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
+        const target = resolved.liveAgent ?? ctx.agents.get(targetSessionId)
         if (target === undefined) {
           throw new Error(`target session ${targetSessionId} is not live; wake it first with butler_send (butler_goal never resumes a cold session)`)
         }
@@ -2450,7 +2719,7 @@ export async function apply(ctx, config) {
         targetSessionId: {
           type: 'string',
           required: true,
-          description: 'Session id (from butler_report/butler_models). Must be live; its workspace owns .butler/sessions.',
+          description: 'Full session id or unique prefix (from butler_report/butler_models). Must be live; its workspace owns .butler/sessions.',
         },
         action: {
           type: 'string',
@@ -2500,17 +2769,19 @@ export async function apply(ctx, config) {
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
-        const targetSessionId = String(args.targetSessionId ?? '').trim()
-        if (!targetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
-        const sid8 = sessionShortId(targetSessionId)
-        if (sid8 === undefined) {
-          throw new Error(`invalid targetSessionId for session files (path traversal or unsupported characters): ${targetSessionId}`)
-        }
+        const requestedTargetSessionId = String(args.targetSessionId ?? '').trim()
+        if (!requestedTargetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
         const action = String(args.action ?? '')
         if (!['read', 'write', 'append', 'list'].includes(action)) {
           throw new Error('`action` must be one of read, write, append, list')
         }
-        const target = ctx.agents.get(targetSessionId)
+        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
+        const sid8 = sessionShortId(targetSessionId)
+        if (sid8 === undefined) {
+          throw new Error(`invalid targetSessionId for session files (path traversal or unsupported characters): ${requestedTargetSessionId}`)
+        }
+        const target = resolved.liveAgent ?? ctx.agents.get(targetSessionId)
         if (target === undefined) {
           throw new Error(`target session ${targetSessionId} is not live; open it first (butler_session_files never resumes a session)`)
         }
@@ -2601,6 +2872,13 @@ export async function apply(ctx, config) {
     const registry = domain.global.get()
     const caller = exec.agent
     const registeredAgent = registry.butlerSessionId ? ctx.agents.get(registry.butlerSessionId) : undefined
+    // Official fork() creates a seeded child (isSeeded + inheritedEventCount)
+    // while the source session may remain live (commands.ts:230-311). Prove the
+    // caller is a fork OF THIS butler's log by fingerprinting the inherited
+    // prefix; an unrelated same-workspace session cannot pass this check.
+    const callerIsForkOfRegistered = registeredAgent === undefined
+      ? false
+      : isVerifiedForkOf(caller.session, registeredAgent.session)
     const decision = butlerIdentityDecision({
       callerSessionId: caller.session.id,
       callerCwd: cwdOf(caller.session),
@@ -2609,10 +2887,10 @@ export async function apply(ctx, config) {
       registeredSessionId: registry.butlerSessionId,
       registeredCwd: registeredAgent === undefined ? undefined : cwdOf(registeredAgent.session),
       registeredAt: registry.registeredAt,
-      // A butler that is still live keeps the role: migration exists only for a
-      // fork/rewind that disposed the original agent. Without this gate any
-      // same-workspace session stole the identity (butler-identity-race.md).
+      // A live butler keeps the role unless the caller is a verified seeded
+      // fork of its own log (the official fork keeps the source live).
       registeredStillLive: registeredAgent !== undefined,
+      callerIsForkOfRegistered,
     })
     if (decision.action === 'migrate') {
       const previousId = registry.butlerSessionId
@@ -2756,6 +3034,11 @@ export async function apply(ctx, config) {
     offs.push(ctx.on('session/event', (session, event) => {
       inspectQuestionEvent(session, event)
       inspectModelErrorEvent(session, event)
+      inspectBriefTurnEvent(session, event)
+    }, { global: true }))
+    offs.push(ctx.on('session/disposed', (session) => {
+      void requeueDelivered(session.id, 'session was disposed while delivered briefs were unconsumed')
+        .catch(error => ctx.logger.warn('butler: could not requeue briefs after session dispose %s: %o', session.id, error))
     }, { global: true }))
     for (const agent of ctx.agents.list()) {
       try {
@@ -2990,6 +3273,8 @@ export async function apply(ctx, config) {
     }))
     offs.push(ctx.on('agent/disposed', (payload) => {
       health.delete(payload.agent.session.id)
+      void requeueDelivered(payload.agent.session.id, 'session was disposed while delivered briefs were unconsumed')
+        .catch(error => ctx.logger.warn('butler: could not requeue briefs after agent dispose %s: %o', payload.agent.session.id, error))
     }))
     return () => {
       for (const off of offs) off()
@@ -3000,7 +3285,6 @@ export async function apply(ctx, config) {
   // with an attempt cap; delivered records kept 7 days. Also detects stalled
   // running sessions and prunes stale health records.
   const RETENTION_MS = 7 * 24 * 3600 * 1000
-  const MAX_ATTEMPTS = 3
   // A pass that outlives the timer interval must not overlap the next one:
   // two concurrent passes could both read the same pending record and steer
   // it twice (the short-id prefix lets receivers dedupe, but we avoid it).
@@ -3016,7 +3300,13 @@ export async function apply(ctx, config) {
   }
   const deliverPassOnce = async () => {
     const now = Date.now()
-    for (const key of [...outbox.keys()]) {
+    const keys = [...outbox.keys()].sort((left, right) => {
+      const a = outbox.get(left)
+      const b = outbox.get(right)
+      return (Number(a?.createdAt) || 0) - (Number(b?.createdAt) || 0)
+        || (left < right ? -1 : left > right ? 1 : 0)
+    })
+    for (const key of keys) {
       const message = outbox.get(key)
       if (!message) continue
       if (message.status === 'delivered') {
@@ -3026,8 +3316,26 @@ export async function apply(ctx, config) {
         continue
       }
       if (message.status !== 'pending') continue
+      // Preserve send order per target: a later brief waits until every earlier
+      // pending message for the same target has been steered. Without this, a
+      // cold target resumed for brief #1 makes brief #2 look "live" in the same
+      // pass, so #2 was steered before #1 (and could be the only one consumed).
+      const earlierPending = keys.some(otherKey => {
+        if (otherKey === key) return false
+        const other = outbox.get(otherKey)
+        if (!other || other.status !== 'pending' || other.targetSessionId !== message.targetSessionId) return false
+        const otherAt = Number(other.createdAt) || 0
+        const messageAt = Number(message.createdAt) || 0
+        return otherAt < messageAt || (otherAt === messageAt && otherKey < key)
+      })
+      if (earlierPending) continue
       if ((message.attempts || 0) >= MAX_ATTEMPTS) {
-        await outbox.update(key, current => ({ ...current, status: 'failed' })).catch(() => {})
+        await outbox.update(key, current => current.status === 'pending' ? {
+          ...current,
+          status: 'failed',
+          failureReason: current.failureReason || 'delivery attempts exhausted',
+          failureDetail: current.failureDetail || `target ${current.targetSessionId} could not be delivered after ${MAX_ATTEMPTS} attempts`,
+        } : current).catch(() => {})
         continue
       }
       const target = ctx.agents.get(message.targetSessionId)
@@ -3056,6 +3364,12 @@ export async function apply(ctx, config) {
           if (presetId === 'standard' && !health.ok) {
             throw new Error(`standard preset missing core tools: ${health.missing.join(', ')}`)
           }
+          const staleWarm = warmed.get(message.targetSessionId)
+          if (staleWarm !== undefined) {
+            warmed.delete(message.targetSessionId)
+            await staleWarm.dispose().catch(disposeError =>
+              ctx.logger.warn('butler: could not release stale warmed session %s: %o', message.targetSessionId, disposeError))
+          }
           warmed.set(message.targetSessionId, handle)
           handle = undefined // ownership transferred to warmed
           await outbox.update(key, current => current.status === 'pending'
@@ -3065,10 +3379,27 @@ export async function apply(ctx, config) {
           if (handle) await handle.dispose().catch(disposeError =>
             ctx.logger.warn('butler: could not release failed resume %s: %o', message.targetSessionId, disposeError))
           const current = outbox.get(key)
-          if (current?.status === 'pending' && current.attempts >= MAX_ATTEMPTS) {
-            await outbox.update(key, row => row.status === 'pending' ? { ...row, status: 'failed' } : row)
-            void queueToButler(message.targetSessionId,
-              `[butler resume blocked] ${message.targetSessionId}: ${String(error).slice(0, 300)}`)
+          const errorName = error?.name ?? ''
+          const errorText = String(error?.message ?? error)
+          const unknownSession = errorName === 'SessionPersistenceNotFoundError'
+            || /SessionPersistenceNotFoundError|session ["'][^"']+["'] not found/i.test(errorText)
+          const attempts = Number(current?.attempts) || 0
+          const failed = unknownSession || (current?.status === 'pending' && attempts >= MAX_ATTEMPTS)
+          if (failed && current?.status === 'pending') {
+            const failureReason = unknownSession ? 'unknown session id' : 'cold target resume failed'
+            const requested = message.targetInput ?? message.targetSessionId
+            await outbox.update(key, row => row.status === 'pending' ? {
+              ...row,
+              status: 'failed',
+              failureReason,
+              failureDetail: errorText.slice(0, 300),
+              ...(row.targetInput === undefined ? { targetInput: requested } : {}),
+            } : row)
+            void queueToButler(message.targetSessionId, unknownSession
+              ? `[butler delivery failed] brief ${message.id.slice(0, 8)} to ${message.targetSessionId}`
+                + (requested !== message.targetSessionId ? ` (requested "${requested}")` : '')
+                + ': unknown session id — the message was NOT delivered and is now failed in the outbox.'
+              : `[butler resume blocked] ${message.targetSessionId}: ${errorText.slice(0, 300)}`)
           }
         }
         continue
@@ -3238,26 +3569,37 @@ export async function apply(ctx, config) {
           if (spaceAt < 0) {
             return { kind: 'error', text: 'Usage: /butler notice <sessionId> <text>' }
           }
-          const targetSessionId = rest.slice(0, spaceAt).trim()
+          const requestedTargetSessionId = rest.slice(0, spaceAt).trim()
           const text = rest.slice(spaceAt + 1).trim()
-          if (!targetSessionId || !text) {
+          if (!requestedTargetSessionId || !text) {
             return { kind: 'error', text: 'Usage: /butler notice <sessionId> <text>' }
           }
+          let resolvedTarget
+          try {
+            resolvedTarget = await resolveTargetSession(requestedTargetSessionId)
+          } catch (error) {
+            return { kind: 'error', text: String(error && error.message || error) }
+          }
+          const targetSessionId = resolvedTarget.sessionId
           const id = randomUUID()
           await outbox.put(id, {
             id,
             targetSessionId,
+            targetInput: requestedTargetSessionId,
             fromSessionId: agent.session.id,
             text: `[User notice] ${text}`,
             kind: 'brief',
             createdAt: Date.now(),
             status: 'pending',
             attempts: 0,
+            lifecycleTracked: true,
           })
-          const live = ctx.agents.get(targetSessionId) !== undefined
+          const live = resolvedTarget.liveAgent !== undefined
           return {
             kind: 'success',
-            text: `Notice ${id.slice(0, 8)} queued for ${targetSessionId} (${live ? 'live: delivers at its next step boundary' : 'cold: delivers after it is opened'}).`,
+            text: `Notice ${id.slice(0, 8)} queued for ${targetSessionId}`
+              + (requestedTargetSessionId === targetSessionId ? '' : ` (resolved from ${requestedTargetSessionId})`)
+              + ` — NOT yet consumed (${live ? 'live: delivers at its next step boundary' : 'cold: delivers after it is opened'}).`,
           }
         }
         const previous = domain.global.get()
@@ -3285,6 +3627,7 @@ export async function apply(ctx, config) {
             createdAt: now,
             status: 'pending',
             attempts: 0,
+            lifecycleTracked: true,
           }).catch(error => ctx.logger.warn('butler: handover notice failed: %o', error))
         }
         agent.steer(createUserMessage({

@@ -11,7 +11,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, credentialState,
   formatInterruptedTurnAlert, modelErrorFromEvent, SESSION_FILES, sessionShortId,
-  sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary } from './logic.js'
+  sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
+  resolveSessionReference, formatSessionReferenceError } from './logic.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -71,7 +72,7 @@ test('plugin_manager mutations are blocked for agents after the reload-hang inci
   const guard = index.slice(guardStart, guardStart + 1000)
   assert.match(guard, /exec\.name === 'plugin_manager' && exec\.agent/)
   assert.match(guard, /pluginManagerGuardReason\(exec\.arguments\?\.action\)/)
-  assert.match(index, /pluginManagerGuardReason \} from '\.\/logic\.js'/)
+  assert.match(index, /pluginManagerGuardReason[^\n]*from '\.\/logic\.js'/)
   const logic = read('logic.js')
   assert.match(logic, /export function pluginManagerGuardReason\(action\)/)
   assert.match(logic, /插件重载只能靠用户重启 DSH/)
@@ -160,8 +161,9 @@ test('the guard migrates butler identity instead of comparing ids for equality',
   const index = read('index.js')
   const guardStart = index.indexOf('ctx.tools.guard((exec)')
   assert.ok(guardStart > 0, 'guard present')
-  const guard = index.slice(guardStart, guardStart + 3000)
+  const guard = index.slice(guardStart, guardStart + 5200)
   assert.match(guard, /butlerIdentityDecision\(/, 'guard delegates to the pure decision function')
+  assert.match(guard, /callerIsForkOfRegistered/, 'verified seeded-fork proof accompanies live butler identity')
   assert.doesNotMatch(guard, /exec\.agent\.session\.id !== registry\.butlerSessionId/,
     'the strict-equality check that broke forks is gone')
   assert.match(guard, /decision\.action === 'migrate'/, 'migration branch present')
@@ -405,6 +407,13 @@ function questionHooks({ rules = [], defer, timeoutMs = 90000 } = {}) {
     questionKey: (sessionId, callId) => `${sessionId}::${callId}`,
     queueToButler: async (fromSessionId, text, dedupeKey) => { alerts.push({ fromSessionId, text, dedupeKey }) },
     config: { questionAnswerRules: rules, questionDeferToButler: defer, questionAnswerTimeoutMs: timeoutMs },
+    resolveTargetSession: async input => {
+      const id = String(input)
+      if (id === 'target') {
+        return { requestedSessionId: id, sessionId: 'target', session: { id: 'target' }, resolvedFrom: 'full', liveAgent: agent }
+      }
+      throw new Error(`no session "${id}" exists in any registered workspace.`)
+    },
   })
   return { hooks, waiters, agent, actor, execute, audit, alerts, dispose: () => dispose?.(),
     afterAuditWrite: fn => { afterPut = fn }, changeActor: id => { actorId = id } }
@@ -889,6 +898,12 @@ function goalHarness() {
   const goalAudit = { put: async (id, row) => { audits.push(row) } }
   const { tool } = runInNewContext(`${block}\n;({ tool: offGoal })`, {
     ctx, goalAudit, defineTool: tool => tool, randomUUID: () => `audit-${audits.length}`,
+    resolveTargetSession: async input => {
+      const id = String(input)
+      const known = agents.get(id) ?? (id === 'session-cold' ? { session: { id } } : undefined)
+      if (!known) throw new Error(`no session "${id}" exists in any registered workspace.`)
+      return { requestedSessionId: id, sessionId: id, session: { id }, resolvedFrom: 'full', liveAgent: agents.get(id) }
+    },
   })
   return { tool, audits, agents, calls, goals }
 }
@@ -1037,10 +1052,19 @@ function sessionFileHarness() {
   const mkdir = async dir => { dirs.add(dir) }
   const agent = { session: { id: 'session-abcdef12-1111-2222-3333-444455556666' } }
   const agents = new Map([[agent.session.id, agent]])
+  const registry = {
+    list: () => [{
+      path: 'C:/fake-ws',
+      sessionIds: [agent.session.id, 'session-12345678-dead'],
+    }],
+    archivedSessionIds: [],
+  }
   const ctx = {
-    get: service => service === 'sessionTitle' ? { get: () => ({ title: '测试会话' }) } : undefined,
+    get: service => service === 'sessionTitle'
+      ? { get: () => ({ title: '测试会话' }) }
+      : service === 'workspaceRegistry' ? registry : undefined,
     workingDirectory: { get: () => 'C:/fake-ws' },
-    agents: { get: id => agents.get(id) },
+    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
     subagents: { rootOf: candidate => candidate },
     tools: { register: candidate => candidate },
     logger: { warn() {} },
@@ -1050,6 +1074,7 @@ function sessionFileHarness() {
     {
       ctx, defineTool: candidate => candidate, path, readFile, writeFile, mkdir,
       SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
+      resolveSessionReference, formatSessionReferenceError,
     })
   return { tool, provisionSessionFiles, readSessionMarkdown, sessionFileLocation, files, dirs, agent, agents,
     exec: { agent: { session: { id: 'session-butler' } } } }
@@ -1096,6 +1121,17 @@ test('butler_session_files creates both skeletons, reads/writes/appends, and rej
   await run({ action: 'list' })
   assert.equal((await run({ action: 'read', file: 'handover' })).content, after.content)
 
+  // Short prefix resolves to the full id before file access.
+  const byShortId = await h.tool.execute({ targetSessionId: 'abcdef12', action: 'read', file: 'plan' }, h.exec)
+  assert.equal(byShortId.sessionId, id)
+  assert.equal(byShortId.exists, true)
+  // A guessed/nonexistent id fails immediately with a candidate, never a write.
+  await assert.rejects(
+    h.tool.execute({ targetSessionId: 'session-12345678-0000', action: 'list' }, h.exec),
+    error => /no session "session-12345678-0000" exists in any registered workspace\./.test(error.message)
+      && /Did you mean:/.test(error.message)
+      && /session-12345678-dead/.test(error.message))
+
   // Path traversal ids/files are rejected.
   await assert.rejects(
     h.tool.execute({ targetSessionId: '../../etc/passwd', action: 'read', file: 'handover' }, h.exec),
@@ -1122,6 +1158,171 @@ test('provisionSessionFiles creates both skeletons without overwriting existing 
   await h.provisionSessionFiles(h.agent)
   assert.equal(await h.readSessionMarkdown('C:/fake-ws', id, 'handover'), 'custom',
     'existing handover content is never overwritten by provisioning')
+})
+
+// Exercise the real butler_send tool + real session resolver against a fake
+// session corpus and in-memory outbox (never touches the real outbox).
+function sendHarness() {
+  const index = read('index.js')
+  const helperStart = index.indexOf('  const cwdOf = (session) => {')
+  const helperEnd = index.indexOf('  const providerCredentialStatus = async (provider) => {')
+  const helperBlock = index.slice(helperStart, helperEnd)
+  const sendStart = index.indexOf('    const offSend = ctx.tools.register(defineTool({')
+  const sendEnd = index.indexOf('    const offModels = ctx.tools.register(defineTool({', sendStart)
+  const sendBlock = index.slice(sendStart, sendEnd)
+  const liveId = 'session-1bbea007-7e73-4340-985b-7d38d440f403'
+  const liveAgent = { session: { id: liveId }, status: 'idle' }
+  const records = [
+    { header: { id: 'session-a1824596-52d1-4b26-8be8-d4f837d46098', cwd: 'E:\\valorant source' }, live: false, persisted: true },
+    { header: { id: 'session-a1824596-aaaa-4b26-8be8-d4f837d46099', cwd: 'E:\\other' }, live: false, persisted: true },
+    { header: { id: liveId, cwd: 'C:\\ws' }, live: true, persisted: true },
+  ]
+  const outboxMap = new Map()
+  const outbox = {
+    put: async (id, record) => { outboxMap.set(id, record) },
+    get: key => outboxMap.get(key),
+    keys: () => [...outboxMap.keys()],
+  }
+  const ctx = {
+    get: service => {
+      if (service === 'sessionQuery') return { listSessions: async () => records }
+      if (service === 'sessionTitle') return { get: () => ({ title: '测试会话' }) }
+      if (service === 'workspaceRegistry') {
+        return { list: () => [{ path: 'C:\\ws', sessionIds: [liveId] }], archivedSessionIds: [] }
+      }
+      return undefined
+    },
+    agents: { get: id => id === liveId ? liveAgent : undefined, list: () => [liveAgent] },
+    workingDirectory: { get: () => 'C:\\ws' },
+    logger: { warn() {} },
+    tools: { register: candidate => candidate },
+    subagents: { rootOf: candidate => candidate },
+  }
+  let nextId = 0
+  const { tool } = runInNewContext(`${helperBlock}\n${sendBlock}\n;({ tool: offSend })`, {
+    ctx, outbox, defineTool: candidate => candidate, randomUUID: () => `msg-${++nextId}`,
+    MAX_BRIEF: 8000, path, readFile: async () => { throw new Error('ENOENT') },
+    writeFile: async () => {}, mkdir: async () => {},
+    SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
+    resolveSessionReference, formatSessionReferenceError,
+  })
+  return { tool, outboxMap, outbox, liveId }
+}
+
+test('butler_send rejects unknown/ambiguous ids before queueing and resolves short prefixes', async () => {
+  const h = sendHarness()
+  const exec = { agent: { session: { id: 'session-butler' } }, signal: new AbortController().signal }
+  const run = args => h.tool.execute({ text: 'brief text', ...args }, exec)
+
+  // Unknown guessed id: immediate error with the real candidate, nothing queued.
+  await assert.rejects(
+    run({ targetSessionId: 'session-a1824596-0ffe-4f4a-9d34-1c2e2a6a4b16' }),
+    error => /^no session "session-a1824596-0ffe-4f4a-9d34-1c2e2a6a4b16" exists in any registered workspace\./.test(error.message)
+      && /Did you mean:/.test(error.message)
+      && error.message.includes('session-a1824596-52d1-4b26-8be8-d4f837d46098  (E:\\valorant source)'))
+  assert.equal(h.outboxMap.size, 0, 'an unknown id never enters the outbox')
+
+  // Ambiguous 8-char prefix: lists both candidates, still nothing queued.
+  await assert.rejects(
+    run({ targetSessionId: 'a1824596' }),
+    error => /ambiguous session id "a1824596" matches 2 sessions:/.test(error.message)
+      && /a1824596-52d1-4b26-8be8-d4f837d46098/.test(error.message)
+      && /a1824596-aaaa-4b26-8be8-d4f837d46099/.test(error.message))
+  assert.equal(h.outboxMap.size, 0, 'an ambiguous prefix never enters the outbox')
+
+  // Unique prefix to a cold persisted session: full id echoed, delivered != consumed.
+  const cold = await run({ targetSessionId: 'a1824596-52d1' })
+  assert.equal(cold.targetSessionId, 'session-a1824596-52d1-4b26-8be8-d4f837d46098')
+  assert.equal(cold.requestedTargetSessionId, 'a1824596-52d1')
+  assert.match(cold.delivery, /NOT yet consumed/)
+  assert.match(cold.delivery, /target is cold/)
+  const coldRecord = h.outboxMap.get(cold.messageId)
+  assert.equal(coldRecord.targetSessionId, 'session-a1824596-52d1-4b26-8be8-d4f837d46098')
+  assert.equal(coldRecord.targetInput, 'a1824596-52d1')
+  assert.equal(coldRecord.status, 'pending')
+
+  // Short id for the live session: resolves to the full id, unchanged delivery.
+  const live = await run({ targetSessionId: h.liveId.slice('session-'.length, 'session-'.length + 8) })
+  assert.equal(live.targetSessionId, h.liveId)
+  assert.match(live.delivery, /NOT yet consumed/)
+  assert.match(live.delivery, /target is live/)
+
+  // Full correct id still works unchanged.
+  const full = await run({ targetSessionId: h.liveId })
+  assert.equal(full.targetSessionId, h.liveId)
+  assert.equal(full.requestedTargetSessionId, undefined)
+  assert.equal(h.outboxMap.size, 3)
+})
+
+// Exercise the delivered-vs-consumed lifecycle helpers with an in-memory outbox.
+function briefLifecycleHarness() {
+  const index = read('index.js')
+  const start = index.indexOf('  const briefTurnEndAt = new Map()')
+  const end = index.indexOf('  // Cold-target waking:', start)
+  const block = index.slice(start, end)
+  const rows = new Map()
+  const outbox = {
+    keys: () => [...rows.keys()],
+    get: key => rows.get(key),
+    update: async (key, fn) => {
+      const current = rows.get(key)
+      if (current !== undefined) rows.set(key, fn(current))
+    },
+  }
+  const ctx = { logger: { warn() {} } }
+  const helpers = runInNewContext(
+    `${block}\n;({ inspectBriefTurnEvent, requeueDelivered, markDeliveredConsumed, requeueUnconfirmedOnRestart })`,
+    { outbox, ctx, MAX_ATTEMPTS: 3 })
+  return { ...helpers, rows, outbox }
+}
+
+test('a completed turn consumes delivered briefs; an aborted/disposed turn requeues them', async () => {
+  const h = briefLifecycleHarness()
+  h.rows.set('msg-1', { id: 'msg-1', targetSessionId: 'session-t', status: 'delivered', deliveredAt: 1000, attempts: 1 })
+  h.rows.set('msg-2', { id: 'msg-2', targetSessionId: 'session-t', status: 'delivered', deliveredAt: 1600, attempts: 1 })
+  const session = { id: 'session-t' }
+  // First completed turn consumes msg-1 (delivered after the previous bound).
+  await h.markDeliveredConsumed('session-t', 0, 1500)
+  assert.equal(h.rows.get('msg-1').consumedAt, 1500)
+  // msg-2 was delivered after that turn and its turn aborts (disposed): requeued.
+  await h.requeueDelivered('session-t', 'turn aborted (disposed) before the brief completed', 1500)
+  assert.equal(h.rows.get('msg-2').status, 'pending')
+  assert.match(h.rows.get('msg-2').requeueReason, /disposed/)
+  assert.equal(h.rows.get('msg-1').status, 'delivered', 'already-consumed brief is not requeued')
+  // A disposed session requeues every delivered-but-unconsumed brief even without a window.
+  h.rows.set('msg-3', { id: 'msg-3', targetSessionId: 'session-t', status: 'delivered', deliveredAt: 2000, attempts: 1 })
+  await h.requeueDelivered('session-t', 'session was disposed while delivered briefs were unconsumed')
+  assert.equal(h.rows.get('msg-3').status, 'pending')
+  // Event dispatch itself: completed turn marks delivered messages consumed.
+  h.rows.set('msg-4', { id: 'msg-4', targetSessionId: 'session-t', status: 'delivered', deliveredAt: 3000, attempts: 1 })
+  h.inspectBriefTurnEvent(session, { type: 'turn/end', time: 3500, data: { reason: { kind: 'completed' } } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.rows.get('msg-4').consumedAt, 3500)
+  // Attempts exhausted: requeue converts to a readable failed record.
+  h.rows.set('msg-5', { id: 'msg-5', targetSessionId: 'session-t', status: 'delivered', deliveredAt: 4000, attempts: 3 })
+  await h.requeueDelivered('session-t', 'session was disposed while delivered briefs were unconsumed')
+  assert.equal(h.rows.get('msg-5').status, 'failed')
+  assert.equal(h.rows.get('msg-5').failureReason, 'delivery lost when session went cold')
+  // Startup reconciliation re-arms tracked unconsumed deliveries, but not legacy rows.
+  h.rows.set('msg-6', { id: 'msg-6', targetSessionId: 'session-t', status: 'delivered',
+    deliveredAt: 5000, attempts: 1, lifecycleTracked: true })
+  h.rows.set('msg-7', { id: 'msg-7', targetSessionId: 'session-t', status: 'delivered',
+    deliveredAt: 5100, attempts: 1 })
+  await h.requeueUnconfirmedOnRestart()
+  assert.equal(h.rows.get('msg-6').status, 'pending')
+  assert.match(h.rows.get('msg-6').requeueReason, /restarted before delivery was confirmed consumed/)
+  assert.equal(h.rows.get('msg-7').status, 'delivered', 'legacy delivered records without the tracking marker are untouched')
+})
+
+test('brief lifecycle hooks are wired and cold delivery failures are readable', () => {
+  const index = read('index.js')
+  assert.match(index, /inspectBriefTurnEvent\(session, event\)/)
+  assert.match(index, /ctx\.on\('session\/disposed'/)
+  assert.match(index, /requeueDelivered\(payload\.agent\.session\.id, 'session was disposed while delivered briefs were unconsumed'\)/)
+  assert.match(index, /failureReason = unknownSession \? 'unknown session id' : 'cold target resume failed'/)
+  assert.match(index, /SessionPersistenceNotFoundError/)
+  assert.match(index, /earlierPending/)
+  assert.match(index, /NOT yet consumed/)
 })
 
 test('butler_report shows handover status, butler_send can attach handover, and sessions auto-provision', () => {
