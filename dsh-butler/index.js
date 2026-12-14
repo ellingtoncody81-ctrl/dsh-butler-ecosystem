@@ -12,16 +12,30 @@
  * @module @local/dsh-butler
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import path from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert } from './logic.js'
+import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert, toolRepairRefusal, formatToolRepairResult,
+  errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer,
+  credentialFailure, credentialState, modelErrorFromEvent, TOOL_CONVENTIONS_SECTION,
+  SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
+  pluginManagerGuardReason } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
+
+/**
+ * How long after an identity migration a migration BACK to the previous holder
+ * counts as a misfire and is rolled back instead of persisted. Two sessions
+ * passing the role back and forth is always a bug, never a fork.
+ */
+const IDENTITY_BOUNCE_MS = 10 * 60 * 1000
 
 /** Plugin configuration. */
 export const Config = z.object({
@@ -37,6 +51,16 @@ export const Config = z.object({
    * could not recover on its own.
    */
   firstTokenTimeoutMs: z.number().min(1000).default(90000),
+  /** Empty by default. Only the local profile owner should add exact, non-authority question rules. */
+  questionAnswerRules: z.array(z.object({
+    sessionId: z.string().required(),
+    questionId: z.string().required(),
+    question: z.string().required(),
+    answer: z.string().required(),
+  })).default([]),
+  questionAnswerTimeoutMs: z.number().min(1000).max(120000).default(90000),
+  /** Owner 授权：规则未命中时把普通提问挂起交给登记管家动态决定；默认开启。 */
+  questionDeferToButler: z.boolean().default(true),
 })
 
 const MAX_BRIEF = 8000
@@ -51,7 +75,8 @@ const outboxRecordSchema = zod.object({
   text: zod.string(),
   kind: zod.enum(['brief', 'alert']),
   createdAt: zod.number(),
-  status: zod.enum(['pending', 'delivering', 'delivered', 'failed']),
+  status: zod.enum(['pending', 'delivering', 'delivered', 'failed', 'canceled']),
+  dedupeKey: zod.string().optional(),
   attempts: zod.number().optional(),
   deliveredAt: zod.number().optional(),
 })
@@ -83,6 +108,20 @@ const healthRecordSchema = zod.object({
   toolSetState: zod.enum(['ok', 'degraded']).optional(),
   /** When the tool-set degradation alert fired. */
   toolSetAlertedAt: zod.number().optional(),
+  /** When the most recent model error surfaced; cleared by a clean turn. */
+  turnErrorAt: zod.number().optional(),
+  /** Structured last-error facts, so the interrupted-turn alert can name them. */
+  lastErrorCode: zod.string().optional(),
+  lastErrorStatus: zod.number().optional(),
+  lastErrorRequestId: zod.string().optional(),
+  /** When the interrupted-turn alert fired, for legacy episode display. */
+  errorEpisodeAlertedAt: zod.number().optional(),
+  /** Number of model failures observed in the CURRENT turn (attempts/streams/turn end). */
+  turnFailureCount: zod.number().optional(),
+  /** Last assistant/attempt finish-error time in the current turn. */
+  attemptErrorAt: zod.number().optional(),
+  /** Last turn number whose interrupted-turn alert was already sent. */
+  interruptedTurnAlertedTurn: zod.number().optional(),
 })
 
 const registrySchema = zod.object({
@@ -99,14 +138,38 @@ const registrySchema = zod.object({
  * restart still wakes the butler; v1/v2 records stay valid. */
 const butlerDomain = defineDomain({
   name: 'butler',
-  version: 3,
-  compatibleVersions: [1, 2],
+  version: 5,
+  compatibleVersions: [1, 2, 3, 4],
   layout: 'per-record',
   global: { schema: registrySchema, initial: { butlerSessionId: '', registeredAt: 0 } },
   tables: {
     outbox: domainTable(outboxRecordSchema),
     health: domainTable(healthRecordSchema),
     watches: domainTable(watchRecordSchema),
+    question_audit: domainTable(zod.object({
+      targetSessionId: zod.string(),
+      callId: zod.string(),
+      actorSessionId: zod.string().optional(),
+      actorCallId: zod.string().optional(),
+      at: zod.number(),
+      /** 代答提交的原文；超时委派等无答题人的记录不填。 */
+      answer: zod.string().optional(),
+      outcome: zod.enum([
+        'attempted', 'waterfall-resolved', 'not-resolved',
+        'delegated-timeout', 'delegated-cancel',
+      ]),
+    })),
+    goal_audit: domainTable(zod.object({
+      targetSessionId: zod.string(),
+      action: zod.enum(['create', 'edit', 'pause', 'resume', 'complete', 'block']),
+      beforePhase: zod.string().optional(),
+      afterPhase: zod.string(),
+      goalId: zod.string(),
+      beforeRevision: zod.number().optional(),
+      afterRevision: zod.number(),
+      actorSessionId: zod.string(),
+      at: zod.number(),
+    })),
   },
 })
 
@@ -129,9 +192,9 @@ const BUTLER_ROLE_TEXT = [
   '  the step notes; present unverified claims as unverified, not as done. Correct drift with project_plan_update and a',
   '  corrective brief via butler_send or send_message.',
   '- READING SESSION RESULTS: never treat a turn outline / response preview as a complete answer — it is a ~120-character',
-  '  sidebar snippet, not the reply. To check what a session actually did, read its evidence file (the session should write',
-  '  verification to .butler/evidence/<topic>.md), search its session with the session-search tools, or read its raw',
-  '  session log. If none of those are available, say the result is unverified instead of inventing detail.',
+  '  sidebar snippet, not the reply. To check what a session actually did, read its per-session handover',
+  '  (.butler/sessions/<session-id first 8>/handover.md; verification belongs in its 证据 section), search its session',
+  '  with the session-search tools, or read its raw session log. If none of those are available, say the result is unverified instead of inventing detail.',
   '- Alerts: [Butler alert] messages mean model failures or stuck projects. Tell the user promptly and propose action.',
   '- PROACTIVE REPORTING: when you send a brief or spawn a session to do work, you are automatically notified when that',
   '  session FINISHES a turn. A [Butler alert] naming a "Dispatched session ... finished turn N" is that notice.',
@@ -232,6 +295,202 @@ export async function apply(ctx, config) {
     }
   }
 
+  // ---- Fixed per-session files: .butler/sessions/<sid8>/{handover,plan}.md ----
+  // Paths are derived only from a validated session id and a closed file enum;
+  // every resolved path is additionally checked against the workspace root.
+  const sessionTitleOf = (session) => {
+    try {
+      const title = ctx.get('sessionTitle')?.get?.(session)?.title
+      if (typeof title === 'string' && title.trim().length > 0) return title.trim()
+    } catch { /* title is optional */ }
+    return session.id
+  }
+  const sessionFileLocation = (workspace, sessionId, file) => {
+    if (typeof workspace !== 'string' || workspace.trim().length === 0) {
+      throw new Error('target session workspace is unknown; open the session first')
+    }
+    if (!SESSION_FILES.includes(file)) throw new Error('`file` must be "handover" or "plan"')
+    const sid8 = sessionShortId(sessionId)
+    if (sid8 === undefined) {
+      throw new Error(`invalid targetSessionId for session files (path traversal or unsupported characters): ${sessionId}`)
+    }
+    const root = path.resolve(workspace)
+    const sessionsRoot = path.resolve(root, '.butler', 'sessions')
+    const dir = path.resolve(sessionsRoot, sid8)
+    const target = path.resolve(dir, `${file}.md`)
+    const within = (parent, child) => {
+      const relative = path.relative(parent, child)
+      return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative)
+    }
+    if (!within(root, dir) || !within(sessionsRoot, dir) || !within(sessionsRoot, target) || !within(root, target)) {
+      throw new Error(`refusing session file path outside workspace: ${file}`)
+    }
+    return {
+      sid8,
+      root,
+      sessionsRoot,
+      dir,
+      target,
+      relative: path.relative(root, target).split(path.sep).join('/'),
+    }
+  }
+  /** Read one fixed session file; ENOENT is reported as undefined. */
+  const readSessionMarkdown = async (workspace, sessionId, file) => {
+    const { target } = sessionFileLocation(workspace, sessionId, file)
+    try {
+      return await readFile(target, 'utf8')
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined
+      throw error
+    }
+  }
+  /** Create the directory and skeleton when missing; never overwrite existing text. */
+  const ensureSessionMarkdown = async (workspace, sessionId, file, { title, now = new Date() } = {}) => {
+    const location = sessionFileLocation(workspace, sessionId, file)
+    await mkdir(location.dir, { recursive: true })
+    let content
+    let created = false
+    try {
+      content = await readFile(location.target, 'utf8')
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+      content = sessionFileSkeleton(file, { sessionId, title, now })
+      try {
+        await writeFile(location.target, content, { encoding: 'utf8', flag: 'wx' })
+        created = true
+      } catch (writeError) {
+        if (writeError?.code !== 'EEXIST') throw writeError
+        content = await readFile(location.target, 'utf8')
+      }
+    }
+    return { ...location, content, created }
+  }
+  /** Replace a fixed session file with supplied content or the fresh skeleton. */
+  const writeSessionMarkdown = async (workspace, sessionId, file, content, { title, now = new Date() } = {}) => {
+    const location = sessionFileLocation(workspace, sessionId, file)
+    // Initialize the directory/file from the fixed skeleton first when absent.
+    await ensureSessionMarkdown(workspace, sessionId, file, { title, now })
+    await mkdir(location.dir, { recursive: true })
+    let next
+    if (content === undefined || content === null) {
+      next = sessionFileSkeleton(file, { sessionId, title, now })
+    } else {
+      next = String(content)
+      next = refreshSessionFileMeta(next, file, { title, now })
+      if (!next.endsWith('\n')) next += '\n'
+    }
+    await writeFile(location.target, next, 'utf8')
+    return { ...location, content: next }
+  }
+  /** Ensure the file exists (skeleton first), then append content at the end. */
+  const appendSessionMarkdown = async (workspace, sessionId, file, content, { title, now = new Date() } = {}) => {
+    const ensured = await ensureSessionMarkdown(workspace, sessionId, file, { title, now })
+    let next = ensured.content
+    if (content !== undefined && content !== null && String(content).length > 0) {
+      const addition = String(content)
+      const separator = next.length === 0 ? '' : next.endsWith('\n') ? '\n' : '\n\n'
+      next = `${next}${separator}${addition}${addition.endsWith('\n') ? '' : '\n'}`
+    }
+    next = refreshSessionFileMeta(next, file, { title, now })
+    await writeFile(ensured.target, next, 'utf8')
+    return { ...ensured, content: next }
+  }
+  /** Auto-provision both skeletons for a root agent when it is created/opened. */
+  const provisionSessionFiles = async (agent) => {
+    try {
+      if (ctx.subagents.rootOf(agent) !== agent) return
+      const workspace = cwdOf(agent.session)
+      if (typeof workspace !== 'string' || workspace.trim().length === 0) return
+      if (sessionShortId(agent.session.id) === undefined) return
+      const title = sessionTitleOf(agent.session)
+      const now = new Date()
+      for (const file of SESSION_FILES) {
+        await ensureSessionMarkdown(workspace, agent.session.id, file, { title, now })
+      }
+    } catch (error) {
+      ctx.logger.warn('butler: could not provision session files for %s: %o', agent?.session?.id, error)
+    }
+  }
+
+  /**
+   * Check whether a provider route currently has usable credentials. Reads the
+   * route's declared apiKeyEnv/nativeAuth from the live settings + LLM
+   * directories, then asks the credentials service only for presence (never
+   * the secret value). OAuth routes are checked through their stored record.
+   * @returns {{status: 'ok'|'missing'|'unknown', refs: string[], oauth: boolean}}
+   */
+  const providerCredentialStatus = async (provider) => {
+    const llm = ctx.get('llm')
+    const credentials = ctx.get('credentials')
+    const settings = ctx.get('settings')
+    const configurable = llm?.listConfigurableProviders?.().find(entry => entry.provider === provider)
+    let profile
+    if (configurable && settings) {
+      try {
+        const namespaces = settings.describe({ redactSecrets: true })
+        profile = namespaces.find(namespace => namespace.ns === configurable.settingsNs)?.value
+        for (const key of configurable.settingsPath ?? []) {
+          profile = typeof profile === 'object' && profile !== null ? Reflect.get(profile, key) : undefined
+        }
+      } catch (error) {
+        ctx.logger.warn('butler: could not read settings for provider %s: %o', provider, error)
+      }
+    }
+    const profileApiKey = profile !== null && typeof profile === 'object' ? Reflect.get(profile, 'apiKeyEnv') : undefined
+    const apiKeyEnv = typeof profileApiKey === 'string' && profileApiKey.length > 0
+      ? profileApiKey : (provider === 'deepseek-official' ? 'DEEPSEEK_API_KEY' : undefined)
+    const nativeAuth = configurable?.nativeAuth
+      ?? (provider === 'deepseek-account' ? { env: [], oauth: true } : undefined)
+    const refs = []
+    if (apiKeyEnv !== undefined) refs.push(apiKeyEnv)
+    else if (Array.isArray(nativeAuth?.env)) refs.push(...nativeAuth.env.filter(ref => typeof ref === 'string' && ref.length > 0))
+    const configuredRefs = []
+    for (const ref of refs) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ref)) continue
+      try {
+        const configured = credentials !== undefined
+          ? (await credentials.describe(ref)).configured
+          : (typeof process !== 'undefined' && typeof process.env[ref] === 'string' && process.env[ref].length > 0)
+        if (configured) configuredRefs.push(ref)
+      } catch (error) {
+        ctx.logger.warn('butler: credential probe failed for %s ref %s: %o', provider, ref, error)
+      }
+    }
+    let oauthConfigured = false
+    const oauthKey = provider === 'deepseek-account'
+      ? 'deepseek-account-platform/default'
+      : nativeAuth?.oauth ? `llm-pi-ai/${provider}` : undefined
+    if (oauthKey !== undefined && credentials !== undefined) {
+      try {
+        oauthConfigured = (await credentials.describeRecord(oauthKey)).configured
+      } catch (error) {
+        ctx.logger.warn('butler: OAuth credential probe failed for %s: %o', provider, error)
+      }
+    }
+    return credentialState({ apiKeyEnv, nativeAuth }, { configuredRefs, oauthConfigured })
+  }
+  /** Human-readable marker used by butler_models for one route availability. */
+  const credentialMarker = (availability) => {
+    if (availability?.status === 'missing') {
+      const reason = availability.refs.length > 0
+        ? `: ${availability.refs.join(', ')}`
+        : availability.oauth ? ': OAuth sign-in required' : ''
+      return ` [no credential${reason}]`
+    }
+    return availability?.status === 'unknown' ? ' [credential unverified]' : ''
+  }
+
+  // Global tool-use convention. The plugin is mounted unscoped (profile-level
+  // bundle), so ctx.systemPrompt.section() registers in the GLOBAL prompt layer:
+  // every agent in every workspace receives it, not just the registered butler.
+  // The workspace AGENTS.md copy stays as a deliberate second layer.
+  ctx.effect(() => ctx.systemPrompt.section({
+    name: TOOL_CONVENTIONS_SECTION.name,
+    order: TOOL_CONVENTIONS_SECTION.order,
+    interpolate: false,
+    text: TOOL_CONVENTIONS_SECTION.text,
+  }))
+
   // Butler role section lifecycle: registered by the user /butler command,
   // re-registered for the recorded butler session on activation and creation.
   const roleDisposers = new Map()
@@ -267,21 +526,225 @@ export async function apply(ctx, config) {
         ctx.logger.warn('butler: could not remove watch %s: %o', messageId, error))
     }
   }
-  const queueToButler = (fromSessionId, text) => {
+  const reservedAlertKeys = new Set()
+  const resolvedQuestionAlerts = new Set()
+  const queueToButler = async (fromSessionId, text, dedupeKey) => {
     const registry = domain.global.get()
     if (!registry.butlerSessionId || registry.butlerSessionId === fromSessionId) return
+    if (dedupeKey !== undefined) {
+      if (reservedAlertKeys.has(dedupeKey) || resolvedQuestionAlerts.has(dedupeKey)
+        || [...outbox.keys()].some(key => outbox.get(key)?.dedupeKey === dedupeKey)) return
+      reservedAlertKeys.add(dedupeKey)
+    }
     const id = randomUUID()
-    outbox.put(id, {
-      id,
-      targetSessionId: registry.butlerSessionId,
-      fromSessionId,
-      text,
-      kind: 'alert',
-      createdAt: Date.now(),
-      status: 'pending',
-    }).catch((error) => {
+    try {
+      await outbox.put(id, {
+        id,
+        targetSessionId: registry.butlerSessionId,
+        fromSessionId,
+        text,
+        kind: 'alert',
+        createdAt: Date.now(),
+        status: 'pending',
+        ...(dedupeKey === undefined ? {} : { dedupeKey }),
+      })
+      if (dedupeKey !== undefined && resolvedQuestionAlerts.has(dedupeKey)) await cancelQuestionAlert(id)
+    } catch (error) {
       ctx.logger.warn('butler: failed to queue alert: %o', error)
+    } finally {
+      if (dedupeKey !== undefined) {
+        reservedAlertKeys.delete(dedupeKey)
+        resolvedQuestionAlerts.delete(dedupeKey)
+      }
+    }
+  }
+
+  // A pending ask_user_question must reach the registered butler as soon as
+  // its tool/call is committed. Keys are session-scoped because call ids are
+  // only unique within one session log. On activation, scan existing live logs
+  // once so a card opened before this plugin mounted is not silently missed.
+  const questionKey = (sessionId, callId) => `question:${sessionId}::${callId}`
+  const cancelQuestionAlert = (id) => outbox.update(id, current => (
+    current.status === 'pending' || current.status === 'delivering'
+      ? { ...current, status: 'canceled' } : current
+  )).catch(error => ctx.logger.warn('butler: could not cancel question alert %s: %o', id, error))
+  const matchesQuestionAlert = (record, sessionId, callId) => record?.dedupeKey === questionKey(sessionId, callId)
+    || (record?.kind === 'alert' && record.fromSessionId === sessionId
+      && record.text.startsWith(`⚠️ 会话在等你回答\n会话：${sessionId}\ncallId：${callId}\n`))
+  const clearQuestionAlert = (sessionId, callId) => {
+    const key = questionKey(sessionId, callId)
+    if (reservedAlertKeys.has(key)) resolvedQuestionAlerts.add(key)
+    for (const id of outbox.keys()) {
+      const record = outbox.get(id)
+      if (!matchesQuestionAlert(record, sessionId, callId)) continue
+      if (record.status !== 'pending' && record.status !== 'delivering') continue
+      const cancellationKey = record.dedupeKey ?? id
+      resolvedQuestionAlerts.add(cancellationKey)
+      void cancelQuestionAlert(id).then(() => {
+        if (!reservedAlertKeys.has(cancellationKey)) resolvedQuestionAlerts.delete(cancellationKey)
+      })
+    }
+  }
+  const questionAlertText = (sessionId, callId, questions) => {
+    const lines = questions.map((question, index) => {
+      const header = question.header !== undefined ? `[${String(question.header)}] ` : ''
+      const detail = question.detail !== undefined ? `\n   detail: ${String(question.detail)}` : ''
+      const options = Array.isArray(question.options) && question.options.length > 0
+        ? `\n   选项：${question.options.map((option, optionIndex) => `${String.fromCharCode(65 + optionIndex)}. ${String(option.label)}`
+          + `${option.description !== undefined ? ` — ${String(option.description)}` : ''}`).join(' / ')}`
+        : ''
+      const multi = question.multiSelect === true ? '\n   multiSelect: true' : ''
+      return `${index + 1}. ${header}${String(question.question ?? '')} (id: ${String(question.id ?? '')})${detail}${options}${multi}`
     })
+    return `⚠️ 会话在等你回答\n会话：${sessionId}\ncallId：${callId}\n${lines.join('\n')}`
+      + `\n这可能是交由管家代答的提问（owner 授权）。先调用 butler_answer_question { targetSessionId: "${sessionId}" } 列出 pending；`
+      + `若该 callId 列在其中，可用 butler_answer_question { targetSessionId: "${sessionId}", callId: "${callId}", answer: "..." } 回答`
+      + '（每个问题一个答案，多个用 "; " 分隔；文本匹配选项 label 则选中该选项，否则作为自定义答案）。'
+      + '不要代答批准工具调用/计划审批 intent 类提问。列表没有该 callId 时请提醒用户手动查看问题。不要把回复入队当作卡片已关闭。'
+  }
+  const alertQuestion = async (session, callId, rawArguments) => {
+    const dedupeKey = questionKey(session.id, callId)
+    if ([...outbox.keys()].some(id => matchesQuestionAlert(outbox.get(id), session.id, callId))) return
+    let parsed
+    try { parsed = typeof rawArguments === 'string' ? JSON.parse(rawArguments) : rawArguments } catch { return }
+    const questions = Array.isArray(parsed?.questions) ? parsed.questions : []
+    if (questions.length === 0) return
+    await queueToButler(session.id, questionAlertText(session.id, callId, questions), dedupeKey)
+  }
+  const isPendingQuestionResult = (data) => {
+    const content = data?.message?.content
+    const text = Array.isArray(content) ? content.find(block => block?.type === 'text')?.text : content
+    try { return JSON.parse(text)?.pending === true } catch { return false }
+  }
+  const questionEvent = (event) => {
+    const data = event?.data
+    if (event?.type === 'tool/call' && data?.name === 'ask_user_question' && data.callId !== undefined) {
+      return { kind: 'open', id: String(data.callId), args: data.arguments }
+    }
+    if (event?.type === 'tool/result') {
+      const id = data?.message?.toolCallId ?? data?.callId
+      if (id !== undefined) return { kind: isPendingQuestionResult(data) ? 'continued' : 'result', id: String(id) }
+    }
+    if (event?.type === 'user/message' && data?.source?.kind === 'user-question-reply') {
+      return { kind: 'admitted', id: String(data.source.callId) }
+    }
+  }
+  const foldQuestionEvents = (events) => {
+    const calls = new Map()
+    for (const event of events) {
+      const change = questionEvent(event)
+      if (!change) continue
+      if (change.kind === 'open') calls.set(change.id, change)
+      else {
+        const current = calls.get(change.id)
+        if (current && current.kind !== 'closed' && (change.kind !== 'admitted' || current.kind === 'continued')) {
+          calls.set(change.id, { ...current, kind: change.kind === 'continued' ? 'continued' : 'closed' })
+        }
+      }
+    }
+    return calls
+  }
+  const inspectQuestionEvent = (session, event) => {
+    const change = questionEvent(event)
+    if (change?.kind === 'open') {
+      void alertQuestion(session, change.id, change.args).catch(error =>
+        ctx.logger.warn('butler: question alert failed for %s: %o', session.id, error))
+    } else if (change?.kind === 'result' || (change?.kind === 'admitted'
+      && foldQuestionEvents(session.snapshotEvents()).get(change.id)?.kind === 'closed')) {
+      clearQuestionAlert(session.id, change.id)
+    }
+  }
+  const scanPendingQuestionEvents = (session, events) => {
+    for (const call of foldQuestionEvents(events).values()) {
+      if (call.kind === 'closed') clearQuestionAlert(session.id, call.id)
+      else void alertQuestion(session, call.id, call.args).catch(error =>
+        ctx.logger.warn('butler: pending question scan failed for %s: %o', session.id, error))
+    }
+  }
+  const questionWaiters = new Map()
+  const questionAudit = domain.table('question_audit')
+  const goalAudit = domain.table('goal_audit')
+  const answerRules = config.questionAnswerRules ?? []
+  const deferToButler = config.questionDeferToButler !== false
+  const questionOrigin = new AsyncLocalStorage()
+  if (answerRules.length || deferToButler) ctx.effect(() => {
+    let active = true
+    const offExecute = ctx.on('tools/execute', async (exec, next) => {
+      // Capture only the normal top-level tool. Clear inherited attribution
+      // for any nested dispatch, including approval and plan tools.
+      const origin = exec.name === 'ask_user_question' && !exec.parent && exec.agent && exec.callId
+        ? { agent: exec.agent, callId: String(exec.callId), used: false } : undefined
+      try { return await questionOrigin.run(origin, next) }
+      finally { if (origin) origin.used = true }
+    }, { global: true })
+    const offRequest = ctx.on('user-questions/request', async (request, next) => {
+      const origin = questionOrigin.getStore()
+      if (!active || !origin || origin.used || request.agent !== origin.agent || !request.signal
+        || request.wait?.timed || (request.wait && String(request.wait.callId) !== origin.callId)) return next()
+      origin.used = true
+      const session = origin.agent.session
+      const actorSessionId = domain.global.get().butlerSessionId
+      const butlerLive = !!actorSessionId && actorSessionId !== session.id && !!ctx.agents.get(actorSessionId)
+      // Approval and plan-review intents grant authority; they always stay in the UI flow.
+      const hasIntent = request.questions.some(question => question.intent !== undefined)
+      const allowedAnswer = butlerLive && !hasIntent
+        ? authorizedQuestionAnswer(answerRules, session.id, request.questions) : undefined
+      const defer = allowedAnswer === undefined && deferToButler && butlerLive && !hasIntent
+      if (allowedAnswer === undefined && !defer) return next()
+      if (request.signal.aborted) return next()
+      const key = questionKey(session.id, origin.callId)
+      if (questionWaiters.has(key)) return next()
+      const waiter = createQuestionWaiter({
+        signal: request.signal,
+        timeoutMs: config.questionAnswerTimeoutMs ?? 90000,
+        onFinish: () => questionWaiters.delete(key),
+      })
+      questionWaiters.set(key, { ...waiter, allowedAnswer, actorSessionId, agent: origin.agent, questions: request.questions })
+      if (allowedAnswer === undefined) {
+        // The tool/call event usually alerted first; this call dedupes by the
+        // same key and supplies the full question shape if that alert missed.
+        await queueToButler(session.id, questionAlertText(session.id, origin.callId, request.questions), key)
+      }
+      let answer
+      try {
+        answer = await waiter.result
+      } catch (error) {
+        const auditId = randomUUID()
+        await questionAudit.put(auditId, {
+          targetSessionId: session.id,
+          callId: origin.callId,
+          at: Date.now(),
+          outcome: 'delegated-cancel',
+        }).catch(auditError => ctx.logger.warn('butler: failed to record canceled question %s: %o', auditId, auditError))
+        throw error
+      }
+      if (answer === undefined) {
+        const auditId = randomUUID()
+        await questionAudit.put(auditId, {
+          targetSessionId: session.id,
+          callId: origin.callId,
+          at: Date.now(),
+          outcome: 'delegated-timeout',
+        }).catch(error => ctx.logger.warn('butler: failed to record question delegation %s: %o', auditId, error))
+        return next()
+      }
+      return answer
+    }, { global: true, prepend: true })
+    return () => {
+      active = false
+      offRequest()
+      offExecute()
+      for (const waiter of questionWaiters.values()) waiter.delegate()
+    }
+  })
+  const scanAllLiveQuestions = () => {
+    for (const agent of ctx.agents.list()) {
+      try {
+        scanPendingQuestionEvents(agent.session, agent.session.snapshotEvents())
+      } catch (error) {
+        ctx.logger.warn('butler: could not rescan questions for %s: %o', agent.session.id, error)
+      }
+    }
   }
 
   ctx.effect(() => {
@@ -371,6 +834,18 @@ export async function apply(ctx, config) {
           const shared = (perWorkspace.get(cwdOf(agent.session)) || 0) > 1
             ? ' (workspace shared with other sessions)' : ''
           lines.push(`- ${agent.session.id} [${agent.status}]${route} ${cwdOf(agent.session)}${shared}${task}${flag}${seen}`)
+          // Fixed per-session handover: show its CURRENT STATUS summary (— when absent/empty).
+          let handoverSummary = '—'
+          try {
+            const workspace = cwdOf(agent.session)
+            if (workspace) {
+              const handover = await readSessionMarkdown(workspace, agent.session.id, 'handover')
+              if (handover !== undefined) handoverSummary = handoverStatusSummary(handover)
+            }
+          } catch (error) {
+            ctx.logger.warn('butler: could not read handover for %s: %o', agent.session.id, error)
+          }
+          lines.push(`  handover: ${handoverSummary}`)
         }
         if (agents.length > MAX_SESSIONS_IN_REPORT) lines.push(`…${agents.length - MAX_SESSIONS_IN_REPORT} more sessions omitted.`)
 
@@ -381,7 +856,11 @@ export async function apply(ctx, config) {
         if (flagged.length > 0) {
           lines.push('## Health flags (last hour)')
           for (const [sessionId, entry] of flagged.slice(0, 15)) {
-            lines.push(`- ${sessionId}: ${entry.consecutiveErrors} consecutive errors; last: ${truncate(entry.lastError, 160)}`)
+            const credential = credentialFailure(entry.lastErrorCode, entry.lastErrorStatus)
+            lines.push(`- ${sessionId}: ${entry.consecutiveErrors} consecutive errors; `
+              + `last: ${truncate(entry.lastError, 160)}`
+              + (credential ? ' [credential issue]' : '')
+              + (entry.lastErrorCode ? ` (code ${entry.lastErrorCode})` : ''))
           }
         }
 
@@ -424,6 +903,10 @@ export async function apply(ctx, config) {
           required: true,
           description: `The brief: context, requirement, and acceptance criteria, self-contained (max ${MAX_BRIEF} characters).`,
         },
+        attachHandover: {
+          type: 'boolean',
+          description: 'Optional. When true, append the target session handover.md (truncated to 4000 characters) to the brief.',
+        },
       },
       output: {
         schema: {
@@ -433,11 +916,13 @@ export async function apply(ctx, config) {
             messageId: { type: 'string', required: true },
             targetSessionId: { type: 'string', required: true },
             delivery: { type: 'string', required: true },
+            handoverAttached: { type: 'boolean' },
           },
         },
         render: (_args, value) => [{
           type: 'text',
-          text: `Brief ${value.messageId} queued for ${value.targetSessionId}: ${value.delivery}`,
+          text: `Brief ${value.messageId} queued for ${value.targetSessionId}: ${value.delivery}`
+            + (value.handoverAttached ? ' (handover.md attached at ≤4000 chars)' : ''),
         }],
       },
       isConcurrencySafe: () => false,
@@ -447,12 +932,32 @@ export async function apply(ctx, config) {
         if (!targetSessionId) throw new Error('invalid brief: `targetSessionId` must be a non-empty string')
         if (!text) throw new Error('invalid brief: `text` must be a non-empty string')
         if (text.length > MAX_BRIEF) throw new Error(`invalid brief: \`text\` exceeds ${MAX_BRIEF} characters`)
+        let handoverAttached = false
+        let body = text
+        if (args.attachHandover === true) {
+          const liveTarget = ctx.agents.get(targetSessionId)
+          const workspace = liveTarget === undefined ? '' : cwdOf(liveTarget.session)
+          if (workspace) {
+            try {
+              const handover = await readSessionMarkdown(workspace, targetSessionId, 'handover')
+              if (handover !== undefined) {
+                const clipped = handover.length > 4000
+                  ? `${handover.slice(0, 4000)}\n…[handover truncated at 4000 chars]`
+                  : handover
+                body = `${text}\n\n--- 目标会话 handover.md ---\n${clipped}`
+                handoverAttached = true
+              }
+            } catch (error) {
+              ctx.logger.warn('butler: could not attach handover for %s: %o', targetSessionId, error)
+            }
+          }
+        }
         const id = randomUUID()
         await outbox.put(id, {
           id,
           targetSessionId,
           fromSessionId: exec.agent ? exec.agent.session.id : '',
-          text,
+          text: body,
           kind: 'brief',
           createdAt: Date.now(),
           status: 'pending',
@@ -464,6 +969,7 @@ export async function apply(ctx, config) {
           delivery: live
             ? 'target is live; queued within seconds, enters its context at its next step boundary (a long-running step delays this).'
             : 'target is cold; delivers after its session is opened.',
+          handoverAttached,
         }
       },
     }))
@@ -493,6 +999,23 @@ export async function apply(ctx, config) {
                   provider: { type: 'string' },
                   model: { type: 'string' },
                   reasoningEffort: { type: 'string' },
+                  credential: { type: 'string' },
+                  credentialRefs: { type: 'string' },
+                  oauth: { type: 'boolean' },
+                },
+              },
+            },
+            providers: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', required: true },
+                  name: { type: 'string', required: true },
+                  credential: { type: 'string', required: true },
+                  credentialRefs: { type: 'string' },
+                  oauth: { type: 'boolean' },
                 },
               },
             },
@@ -500,18 +1023,33 @@ export async function apply(ctx, config) {
         },
         render: (_args, value) => [{
           type: 'text',
-          text: value.sessions.length === 0
+          text: (value.sessions.length === 0
             ? 'No live sessions.'
             : value.sessions.map(session =>
               `- ${session.name} [${session.status}] ${session.sessionId}\n`
               + `  workspace: ${session.workspace}\n`
               + `  model: ${session.provider ? `${session.provider}/${session.model}` : '(unset — adapter default)'}`
-              + `${session.reasoningEffort ? ` effort: ${session.reasoningEffort}` : ''}`).join('\n'),
+              + `${session.reasoningEffort ? ` effort: ${session.reasoningEffort}` : ''}`
+              + (session.credential === 'missing'
+                ? ` [no credential${session.credentialRefs ? `: ${session.credentialRefs}` : session.oauth ? ': OAuth sign-in required' : ''}]`
+                : session.credential === 'unknown' ? ' [credential unverified]' : '')).join('\n'))
+            + (value.providers?.length
+              ? `\nAvailable provider routes:\n${value.providers.map(provider =>
+                `- ${provider.id} (${provider.name})`
+                + (provider.credential === 'missing'
+                  ? ` [no credential${provider.credentialRefs ? `: ${provider.credentialRefs}` : provider.oauth ? ': OAuth sign-in required' : ''}]`
+                  : provider.credential === 'unknown' ? ' [credential unverified]' : '')).join('\n')}`
+              : ''),
         }],
       },
       isConcurrencySafe: () => true,
       async execute(_args, _exec) {
         const sessions = []
+        const statusCache = new Map()
+        const statusOf = async (provider) => {
+          if (!statusCache.has(provider)) statusCache.set(provider, await providerCredentialStatus(provider))
+          return statusCache.get(provider)
+        }
         for (const agent of ctx.agents.list()) {
           let name = agent.session.id
           try {
@@ -520,6 +1058,15 @@ export async function apply(ctx, config) {
             // No runtime owner: fall back to the session id.
           }
           const selection = agent.model.current()
+          let credential
+          if (selection) {
+            const availability = await statusOf(selection.provider)
+            credential = {
+              credential: availability.status,
+              ...(availability.refs.length > 0 ? { credentialRefs: availability.refs.join(', ') } : {}),
+              ...(availability.oauth ? { oauth: true } : {}),
+            }
+          }
           sessions.push({
             sessionId: agent.session.id,
             name,
@@ -532,9 +1079,23 @@ export async function apply(ctx, config) {
                 ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
               }
               : {}),
+            ...credential,
           })
         }
-        return { sessions }
+        const llm = ctx.get('llm')
+        const configured = new Map((llm?.listConfigurableProviders?.() ?? []).map(entry => [entry.provider, entry.displayName]))
+        const providers = []
+        for (const provider of llm?.listProviders?.() ?? []) {
+          const availability = await statusOf(provider.id)
+          providers.push({
+            id: provider.id,
+            name: configured.get(provider.id) || provider.name || provider.id,
+            credential: availability.status,
+            ...(availability.refs.length > 0 ? { credentialRefs: availability.refs.join(', ') } : {}),
+            ...(availability.oauth ? { oauth: true } : {}),
+          })
+        }
+        return { sessions, providers }
       },
     }))
     const offSetModel = ctx.tools.register(defineTool({
@@ -619,6 +1180,13 @@ export async function apply(ctx, config) {
           if (!efforts.some(candidate => candidate.id === effort)) {
             throw new Error(`model ${provider}/${model} does not advertise effort "${effort}"; available: ${efforts.map(e => e.id).join(', ') || '(none)'}`)
           }
+        }
+        const availability = await providerCredentialStatus(provider)
+        if (availability.status === 'missing') {
+          const reason = availability.refs.length > 0
+            ? ` (${availability.refs.join(', ')})`
+            : availability.oauth ? ' (OAuth sign-in required)' : ''
+          throw new Error(`provider "${provider}" has no stored credential${reason}; switching would leave the session unable to run`)
         }
         const previous = target.model.current()
         target.model.select({ provider, model, ...(effort ? { reasoningEffort: effort } : {}) })
@@ -1032,7 +1600,7 @@ export async function apply(ctx, config) {
       name: 'butler_answer_question',
       description: 'Answer a pending ask_user_question card that a dispatched session is waiting on, so automation does '
         + 'not stall on a manual click. Restricted to the registered butler session. Uses the official userQuestions '
-        + 'service; never fabricates a reply. Call butler_answer_question WITHOUT `answer` first to LIST the pending '
+        + 'service or a live waterfall delegated under the local owner\'s question-answer override. Call butler_answer_question WITHOUT `answer` first to LIST the pending '
         + 'questions (their callId, question ids, and option labels), then call it again with `answer` to settle them. '
         + 'The answer must name EVERY question of that call exactly once. Answering consumes a user-authority action on '
         + 'the caller\'s behalf, so tell the user what you answered.',
@@ -1061,6 +1629,10 @@ export async function apply(ctx, config) {
             sessionId: { type: 'string', required: true },
             mode: { type: 'string', required: true },
             answered: { type: 'boolean' },
+            queued: { type: 'boolean' },
+            via: { type: 'string' },
+            answer: { type: 'string' },
+
             pending: {
               type: 'array',
               items: {
@@ -1081,32 +1653,33 @@ export async function apply(ctx, config) {
               ? `${value.pending.length} pending question call(s) on ${value.sessionId}:\n`
                 + value.pending.map(p => `- callId ${p.callId}: ${p.questions}`).join('\n')
               : `No pending questions on ${value.sessionId}.`)
-            : (value.answered
-              ? `Answered the pending question on ${value.sessionId}.`
-              : `No pending question matched on ${value.sessionId}.`),
+            : (value.queued
+              ? `Queued the answer for ${value.sessionId}; the continued question is not confirmed resolved until the target admits the reply.`
+              : value.answered
+                ? (value.via === 'waterfall'
+                  ? `Committed answer ${JSON.stringify(value.answer)} to the live waterfall on ${value.sessionId}; verify the target tool result separately.`
+                  : `Answered the pending question on ${value.sessionId}.`)
+                : `No pending question matched on ${value.sessionId}.`),
         }],
       },
       isConcurrencySafe: () => false,
-      async execute(args) {
+      async execute(args, exec) {
         const sessionId = args.targetSessionId.trim()
         if (!sessionId) throw new Error('`targetSessionId` must be a non-empty string')
         const service = ctx.get('userQuestions')
-        if (service === undefined) {
-          throw new Error('the userQuestions service is unavailable; cannot answer question cards in this deployment')
-        }
         const agent = ctx.agents.get(sessionId)
         if (agent === undefined) throw new Error(`session ${sessionId} is not live; wake it first with butler_send`)
         // Pending questions are read from TWO sources, because neither alone is
 // complete:
         //
-        // 1. The userQuestions projection. It is nested ({ questions: { active } })
-        //    and only promotes a call to state 'continued' after that call has
-        //    been answered — a call still WAITING for a human stays 'open'. Only
-        //    'continued' entries are answerable.
-        // 2. The live session log. While a card waits, no `tool/result` exists
-        //    for the ask_user_question call, so the projection may not list it at
-        //    all. An unmatched `tool/call` for ask_user_question is exactly the
-        //    visible-but-unanswerable card the user sees.
+        //     // 1. The live session log — the PRIMARY source. It is the only one that
+        //    sees a card created under the legacy blocking schema, which is most
+        //    of them (`projection.ts:248` drops every tool/call while
+        //    `fold.timed` is false, and that schema carries no timed parameter).
+        // 2. The userQuestions projection — a supplement for `timed` cards that
+        //    were already answered and are answerable as 'continued'. Only
+        //    'continued' entries are actionable here; a waiting legacy card
+        //    never appears in it at all.
         const byCall = new Map()
         try {
           const state = ctx.sessionProjections?.stateOf?.(agent.session, 'userQuestions')
@@ -1121,15 +1694,29 @@ export async function apply(ctx, config) {
         try {
           const answered = new Set()
           const asked = new Map()
-          for (const event of agent.session.events || []) {
+          // `Session` has NO `events` property: it exposes `snapshotEvents()`,
+          // `ownEvents()`, and `eventAt(seq)` only, with `log` private
+          // (dsh-session/src/index.ts:558,761,778). The earlier
+          // `agent.session.events || []` therefore iterated an EMPTY array on
+          // every session, so this source could never find a card — the exact
+          // bug behind "No pending questions" on a visible card.
+          const events = typeof agent.session.snapshotEvents === 'function'
+            ? agent.session.snapshotEvents()
+            : []
+          for (const event of events) {
             const data = event.data
             if (event.type === 'tool/call' && data?.name === 'ask_user_question') {
               asked.set(String(data.callId), data.arguments)
             } else if (event.type === 'tool/result') {
-              const callId = data?.message?.toolCallId
+              // The logged shape nests it under `message.toolCallId`
+              // (verified on session-cd76755e); accept a top-level `callId`
+              // too so a shape change cannot silently resurrect this bug.
+              const callId = data?.message?.toolCallId ?? data?.callId
               if (callId !== undefined) answered.add(String(callId))
             } else if (event.type === 'user/message' && data?.source?.kind === 'user-question-reply') {
-              answered.add(String(data.source.callId))
+              // Late replies settle only a continued card; do not hide a
+              // blocking card whose tool never returned.
+              if (byCall.get(String(data.source.callId))?.state === 'continued') answered.add(String(data.source.callId))
             }
           }
           for (const [callId, rawArgs] of asked) {
@@ -1147,9 +1734,23 @@ export async function apply(ctx, config) {
         } catch (error) {
           ctx.logger.warn('butler: could not scan session log for pending questions %s: %o', sessionId, error)
         }
+        for (const [key, waiter] of questionWaiters) {
+          if (waiter.agent !== agent) continue
+          const callId = key.slice(questionKey(sessionId, '').length)
+          byCall.set(callId, { callId, questions: waiter.questions, state: 'waterfall', allowedAnswer: waiter.allowedAnswer })
+        }
         const listed = [...byCall.values()].map(item => ({
           callId: String(item.callId),
-          questions: (item.questions || []).map(q => `${String(q.id)}: ${String(q.header || q.question || '')}`).join(' | '),
+          questions: (item.questions || []).map(q => `${String(q.id)}: ${String(q.header || q.question || '')}`
+            + (q.question !== undefined && q.header !== undefined ? ` — ${String(q.question)}` : '')
+            + (q.detail !== undefined ? ` (detail: ${String(q.detail)})` : '')
+            + (q.options?.length ? ` [${q.options.map(o => `${o.label}${o.description !== undefined ? ': ' + String(o.description) : ''}`).join(' / ')}]` : ''))
+            .join(' | ')
+            + (item.state === 'waterfall'
+              ? (item.allowedAnswer !== undefined
+                ? ` (owner rule active; exact answer: ${JSON.stringify(item.allowedAnswer)})`
+                : ' (delegated to butler; answerable by butler_answer_question)')
+              : item.state === 'awaiting-human' ? ' (UI only)' : ''),
           raw: item,
         }))
         if (args.answer === undefined) {
@@ -1167,16 +1768,72 @@ export async function apply(ctx, config) {
             + (args.callId !== undefined ? ` with callId ${args.callId}` : '')
             + '; call butler_answer_question without `answer` to list them')
         }
+        if (args.callId === undefined && listed.length !== 1) throw new Error('Specify callId when more than one question is pending.')
         const target = chosen[0]
+        if (target.raw.state === 'waterfall') {
+          const key = questionKey(sessionId, target.callId)
+          const waiter = questionWaiters.get(key)
+          const actorSessionId = exec.agent?.session.id
+          const stillAuthorized = () => !!actorSessionId && actorSessionId === waiter?.actorSessionId
+            && domain.global.get().butlerSessionId === actorSessionId && ctx.agents.get(actorSessionId) === exec.agent
+            && ctx.agents.get(sessionId) === agent && !exec.signal.aborted
+          if (!args.callId || !stillAuthorized()) {
+            throw new Error('Waterfall answers require the exact callId from the registered butler.')
+          }
+          let answerValue
+          if (waiter.allowedAnswer !== undefined) {
+            if (waiter.allowedAnswer !== args.answer) {
+              throw new Error('This question has an owner rule; the answer must match its configured option.')
+            }
+            answerValue = { answers: [{ id: waiter.questions[0].id, selected: [waiter.allowedAnswer] }] }
+          } else {
+            const parts = args.answer.split(';').map(part => part.trim()).filter(Boolean)
+            answerValue = butlerQuestionAnswer(waiter.questions, parts)
+            if (answerValue === undefined) {
+              throw new Error(`the waterfall question has ${waiter.questions.length} item(s); provide one answer per item `
+                + `(separate with "; "), and approval/plan-review intents cannot be answered by the butler. Pending: ${target.questions}`)
+            }
+          }
+          const auditId = randomUUID()
+          await questionAudit.put(auditId, { targetSessionId: sessionId, callId: target.callId,
+            actorSessionId, actorCallId: String(exec.callId), at: Date.now(), outcome: 'attempted', answer: args.answer })
+          const answered = stillAuthorized() && questionWaiters.get(key) === waiter && waiter.answer(answerValue)
+          await questionAudit.update(auditId, row => ({ ...row, outcome: answered ? 'waterfall-resolved' : 'not-resolved' }))
+            .catch(error => ctx.logger.warn('butler: failed to finalize question audit %s: %o', auditId, error))
+          if (!answered) throw new Error(`Question ${target.callId} expired, was canceled, or no longer belongs to this butler; no answer was submitted.`)
+          return { sessionId, mode: 'answer', answered: true, via: 'waterfall', answer: args.answer }
+        }
+        if (target.raw.state !== 'continued') {
+          throw new Error(`Question ${target.callId} must be answered in the UI; no reply was queued.`)
+        }
+        if (service === undefined) throw new Error('The continued-question API is unavailable.')
         const parts = args.answer.split(';').map(part => part.trim()).filter(Boolean)
         const items = target.raw.questions || []
         if (parts.length !== items.length) {
           throw new Error(`this question call has ${items.length} item(s); the answer must name each exactly once `
             + `(separate them with "; "). Pending: ${target.questions}`)
         }
-        const answers = items.map((item, index) => ({ id: String(item.id), value: parts[index] }))
-        const continued = service.answer(agent, target.callId, { answers })
-        return { sessionId, mode: 'answer', answered: continued !== false }
+        // Official shape (dsh-user-questions/src/types.ts:73-86):
+//   AskUserQuestionAnswerItem = { id: string; selected: string[]; custom?: string }
+// The earlier `{ id, value }` was NOT legal: `selected` is the field the tool
+// reads, so the reply carried no choice and the card never settled even though
+// the message was delivered (cd76755e seq=62).
+        const answers = items.map((item, index) => {
+          const chosen = parts[index]
+          const labels = Array.isArray(item.options) ? item.options.map(option => String(option.label)) : []
+          // A listed option label is a SELECTION; anything else is the free-text
+          // "Other" channel the schema calls `custom`.
+          return labels.includes(chosen)
+            ? { id: String(item.id), selected: [chosen] }
+            : { id: String(item.id), selected: [], custom: chosen }
+        })
+        // The official service only accepts continued cards. A foreground
+        // blocking card awaits the UI answerer, not an agent inbox message.
+        // Let service errors propagate; never synthesize a reply as a fallback.
+        if (service.answer(agent, target.callId, { answers }) !== true) {
+          throw new Error(`Question ${target.callId} is not answerable through the continued-question API; no reply was queued.`)
+        }
+        return { sessionId, mode: 'answer', answered: false, queued: true }
       },
     }))
     const offCompact = ctx.tools.register(defineTool({
@@ -1330,6 +1987,573 @@ export async function apply(ctx, config) {
         }
       },
     }))
+    // Repair a session whose preset subtree never activated: dispose the live
+    // agent so the next resume re-runs mountPreset. This is the ONLY programmatic
+    // path (see .butler/evidence/tool-recovery.md §2): select() refuses started
+    // sessions, recompose() is a no-op for the current generation, and
+    // agents.resume() rejects a registered id.
+    const offRepairTools = ctx.tools.register(defineTool({
+      name: 'butler_repair_tools',
+      description: 'Force a degraded session to re-mount its agent-preset plugin tree, which restores missing '
+        + 'core tools (pwsh/read/write/edit/glob/grep) WITHOUT changing its history. Restricted to the registered '
+        + 'butler session. '
+        + 'Background: a session can end up with a tool set that has every dsh-tool-* plugin missing (butler_*, '
+        + 'MCP and working_directory survive). That defect persists across ordinary messages — sending another '
+        + 'message does NOT fix it — because the preset binding for that live agent is stale. '
+        + 'This tool disposes the live agent and resumes it from the SAME persisted log, which re-runs the preset '
+        + 'mount. The full conversation is preserved; only an in-progress turn would be lost, so a RUNNING session '
+        + 'is refused unless `force: true` is passed. '
+        + 'Use butler_report or a tool-set health alert to find degraded sessions.',
+      parameters: {
+        targetSessionId: {
+          type: 'string',
+          required: true,
+          description: 'Session id to repair (from butler_report or a tool-set health alert).',
+        },
+        force: {
+          type: 'boolean',
+          description: 'Repair even when the session is RUNNING. The current turn is cancelled; history is kept.',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            sessionId: { type: 'string', required: true },
+            repaired: { type: 'boolean', required: true },
+            missingBefore: { type: 'array', items: { type: 'string' } },
+            missingAfter: { type: 'array', items: { type: 'string' } },
+            reason: { type: 'string' },
+            wasRunning: { type: 'boolean' },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: formatToolRepairResult({
+            sessionId: value.sessionId,
+            before: value.missingBefore || [],
+            after: value.missingAfter || [],
+            repaired: value.repaired,
+            reason: value.reason,
+          }),
+        }],
+      },
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const targetSessionId = String(args.targetSessionId || '').trim()
+        const force = args.force === true
+        const ownSessionId = exec.agent === undefined ? undefined : exec.agent.session.id
+        const live = ctx.agents.get(targetSessionId)
+        const wasRunning = live !== undefined && live.status === 'running'
+        // What is missing right now, measured the same way the health sentinel does.
+        const missingOf = (agent) => {
+          try {
+            const names = ctx.tools.definitions(agent).map(definition => definition.name)
+            return toolSetHealth(names).missing
+          } catch (error) {
+            ctx.logger.warn('butler: could not read tools for %s: %o', targetSessionId, error)
+            return undefined
+          }
+        }
+        const missingBefore = live === undefined ? [] : (missingOf(live) ?? [])
+        const refusal = toolRepairRefusal({
+          sessionId: targetSessionId,
+          ownSessionId,
+          status: live === undefined ? 'idle' : live.status,
+          hasPersistence: ctx.get('sessionPersistence') !== undefined,
+          currentlyMissing: live === undefined ? undefined : missingBefore,
+          force,
+        })
+        if (refusal !== undefined) throw new Error(refusal)
+        // A live agent the butler did not create cannot be disposed: `ctx.agents`
+        // exposes Agent (cancel/whenIdle) and no handle, and `detach` is a private
+        // single-shot capability returned only by `enter()`. So a live agent must
+        // be RELEASED first (the GUI closes it, or a fresh butler-owned resume
+        // takes over once it is gone). Report that instead of faking a repair.
+        if (live !== undefined) {
+          throw new Error(`cannot repair ${targetSessionId} in place: it is a LIVE agent that this butler did `
+            + 'not create, and ctx.agents exposes no dispose handle for it (only the owner of the create/resume '
+            + 'call can release it). '
+            + 'Options, cheapest first: (1) close the session tab in the GUI, then call butler_repair_tools again — '
+            + 'the butler can then resume it and the preset tree re-mounts; (2) use butler_tool_diagnose to read what '
+            + 'the preset tree is waiting for before deciding.');
+        }
+        // Resume from the persisted log: this re-runs composeAgent → mountPreset.
+        const handle = await ctx.agents.resume({ resumeSessionId: targetSessionId, signal: exec.signal })
+        const agent = handle.agent
+        const missingAfter = missingOf(agent) ?? []
+        // Keep the repaired agent live only when tools actually came back; a still
+        // broken agent is released so it does not pin memory pointlessly.
+        const repaired = missingAfter.length === 0
+        if (!repaired) {
+          await handle.dispose().catch(error =>
+            ctx.logger.warn('butler: could not release unrepaired session %s: %o', targetSessionId, error))
+        }
+        if (repaired) {
+          const entry = healthOf(targetSessionId)
+          entry.toolSetState = 'ok'
+          entry.toolSetAlertedAt = 0
+          persistHealth(targetSessionId)
+        }
+        return {
+          sessionId: targetSessionId,
+          repaired,
+          missingBefore,
+          missingAfter,
+          wasRunning,
+          ...(repaired ? {} : { reason: 'the preset subtree still did not mount after a fresh resume; '
+            + 'this session is not repairable by dispose→resume — start a replacement session' }),
+        }
+      },
+    }))
+    // Diagnose WHY a preset subtree is incomplete. The registry's own
+    // `diagnostic()` re-audits the mounted tree and reports rows shaped
+    // "<id> (<name>): waiting for <services>"; `list()` is the public reader.
+    const offToolDiagnose = ctx.tools.register(defineTool({
+      name: 'butler_tool_diagnose',
+      description: 'Report agent-preset activation diagnostics plus the live tool-set health of every session. '
+        + 'Restricted to the registered butler session. '
+        + 'A preset whose rows never all activated reports the exact Host services still missing '
+        + '(for example "tool-pwsh (@deepseek-ai/dsh-tool-pwsh): waiting for shell, shellEnv"). '
+        + 'Use this to explain WHY a session lost its core tools before repairing it, and to confirm the preset '
+        + 'used by a healthy session is intact.',
+      parameters: {
+        sessionId: {
+          type: 'string',
+          description: 'Optional: limit the per-session rows to this session id.',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            presets: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: { type: 'string', required: true },
+                  broken: { type: 'string' },
+                },
+              },
+            },
+            sessions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  sessionId: { type: 'string', required: true },
+                  preset: { type: 'string' },
+                  status: { type: 'string' },
+                  toolCount: { type: 'number' },
+                  missingCore: { type: 'array', items: { type: 'string' } },
+                  healthy: { type: 'boolean' },
+                },
+              },
+            },
+            presetRegistry: { type: 'boolean' },
+            note: { type: 'string' },
+          },
+        },
+        render: (_args, value) => {
+          const lines = []
+          lines.push(value.presetRegistry === false
+            ? 'agentPresets service is NOT mounted here — no preset diagnostics available.'
+            : 'Preset activation diagnostics:')
+          if (value.presetRegistry !== false) {
+            if (value.presets.length === 0) lines.push('  (no presets declared)')
+            for (const preset of value.presets) {
+              lines.push(`  ${preset.id}: ${preset.broken === undefined ? 'OK (every row activated)' : 'UNFINISHED'}`)
+              if (preset.broken !== undefined) {
+                for (const line of preset.broken.split('\n')) lines.push(`      ${line}`)
+              }
+            }
+          }
+          lines.push('')
+          lines.push('Live session tool sets (core = pwsh/read/write/edit/glob/grep):')
+          if (value.sessions.length === 0) lines.push('  (no live sessions)')
+          for (const row of value.sessions) {
+            lines.push(`  ${row.healthy ? 'OK      ' : 'DEGRADED'} ${row.sessionId}`
+              + `${row.preset === undefined ? '' : ` preset=${row.preset}`}`
+              + `${row.status === undefined ? '' : ` ${row.status}`}`
+              + ` tools=${row.toolCount}`
+              + `${row.missingCore.length === 0 ? '' : ` missing=${row.missingCore.join(',')}`}`)
+          }
+          if (value.note !== undefined) { lines.push(''); lines.push(value.note) }
+          return [{ type: 'text', text: lines.join('\n') }]
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args) {
+        const wanted = typeof args.sessionId === 'string' ? args.sessionId.trim() : ''
+        const presets = ctx.get('agentPresets')
+        let presetRows = []
+        let registryMounted = presets !== undefined
+        if (presets !== undefined) {
+          try {
+            // `list()` runs diagnostic() per definition: a mounted tree is
+            // re-audited (waiting once for the Host loader), and a tree with
+            // unfinished rows reports the services those rows are missing.
+            presetRows = (await presets.list()).map(row => ({
+              id: row.id,
+              ...(typeof row.broken === 'string' && row.broken.length > 0 ? { broken: row.broken } : {}),
+            }))
+          } catch (error) {
+            registryMounted = false
+            ctx.logger.warn('butler: preset diagnostic read failed: %o', error)
+          }
+        }
+        const sessionRows = []
+        for (const agent of ctx.agents.list()) {
+          const id = agent.session.id
+          if (wanted.length > 0 && id !== wanted) continue
+          let toolCount = 0
+          let missingCore = []
+          try {
+            const names = ctx.tools.definitions(agent).map(definition => definition.name)
+            const health = toolSetHealth(names)
+            toolCount = health.total
+            missingCore = health.missing
+          } catch (error) {
+            ctx.logger.warn('butler: tool read failed for %s: %o', id, error)
+            continue
+          }
+          let preset
+          if (presets !== undefined) {
+            const recorded = presets.presetForSession(agent.session)
+            if (recorded !== null && recorded !== undefined) preset = String(recorded)
+          }
+          sessionRows.push({
+            sessionId: id,
+            ...(preset === undefined ? {} : { preset }),
+            status: String(agent.status),
+            toolCount,
+            missingCore,
+            healthy: missingCore.length === 0,
+          })
+        }
+        sessionRows.sort((left, right) => (Number(left.healthy) - Number(right.healthy))
+          || left.sessionId.localeCompare(right.sessionId))
+        const brokenCount = presetRows.filter(row => row.broken !== undefined).length
+        const anyDegraded = sessionRows.some(row => !row.healthy)
+        return {
+          presets: presetRows,
+          sessions: sessionRows,
+          presetRegistry: registryMounted,
+          ...(brokenCount === 0 && !anyDegraded ? {} : {
+            note: brokenCount > 0
+              ? `${brokenCount} preset(s) have unfinished rows — the text above names the Host services they wait `
+                + 'for. A degraded session bound to such a preset cannot be healed by resuming it; the preset must '
+                + 'activate first (which happens once those services finish starting).'
+              : 'Every preset is intact, so a degraded session is a stale per-agent binding: butler_repair_tools can '
+                + 'rebuild it, but only once the session is not live (close its tab first).',
+          }),
+        }
+      },
+    }))
+    const summarizeGoal = (goal) => ({
+      id: String(goal.id),
+      revision: goal.revision,
+      objective: goal.objective,
+      phase: goal.phase,
+      roundsStarted: goal.roundsStarted,
+      maxGoalRounds: goal.maxGoalRounds,
+      ...(goal.blockedReason === undefined ? {} : {
+        blockedReason: { code: goal.blockedReason.code, message: goal.blockedReason.message },
+      }),
+      activation: goal.activation,
+      createdAt: goal.createdAt,
+      updatedAt: goal.updatedAt,
+    })
+    const offGoal = ctx.tools.register(defineTool({
+      name: 'butler_goal',
+      description: 'Control the persisted GOAL MODE of ANY live session (get, create, edit, pause, resume, complete, block). '
+        + 'Restricted to the registered butler session. This is external control only: use get to read the current goal id and '
+        + 'revision, then pass that exact id internally (ref revision is always the current live revision, never guessed). '
+        + 'A missing goal on get returns exists:false; create on an existing non-complete goal propagates GOAL_ALREADY_EXISTS; '
+        + 'actions on a session without a goal propagate GOAL_NOT_FOUND. A cold target is refused — call butler_send to wake '
+        + 'it first; this tool never auto-resumes a session. For block, blockedReason defaults to '
+        + '{ code: "blocked-by-butler", message: "Blocked by the registered butler" }; a caller-provided code must be lower-kebab-case.',
+      parameters: {
+        targetSessionId: {
+          type: 'string',
+          required: true,
+          description: 'Session id whose goal is controlled (from butler_report/butler_models). Must be live.',
+        },
+        action: {
+          type: 'string',
+          required: true,
+          enum: ['get', 'create', 'edit', 'pause', 'resume', 'complete', 'block'],
+          description: 'Goal operation to perform on the target session.',
+        },
+        objective: {
+          type: 'string',
+          description: 'New objective for create/edit. Required for create; optional for edit.',
+        },
+        maxGoalRounds: {
+          type: 'number',
+          description: 'Positive safe-integer cap on automatic continuation rounds for create/edit.',
+        },
+        blockedReason: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'Reason for block: { code, message }. Both are optional here; missing parts use the butler defaults.',
+          properties: {
+            code: {
+              type: 'string',
+              description: 'Lower-kebab-case classification, e.g. "waiting-for-user". Defaults to "blocked-by-butler".',
+            },
+            message: {
+              type: 'string',
+              description: 'Human-readable blocker explanation. Defaults to "Blocked by the registered butler".',
+            },
+          },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            sessionId: { type: 'string', required: true },
+            exists: { type: 'boolean', required: true },
+            goal: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                revision: { type: 'number', required: true },
+                objective: { type: 'string', required: true },
+                phase: { type: 'string', required: true, enum: ['active', 'paused', 'blocked', 'complete'] },
+                roundsStarted: { type: 'number', required: true },
+                maxGoalRounds: { type: 'number', required: true },
+                blockedReason: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    code: { type: 'string', required: true },
+                    message: { type: 'string', required: true },
+                  },
+                },
+                activation: { type: 'string', required: true, enum: ['armed', 'disarmed'] },
+                createdAt: { type: 'number', required: true },
+                updatedAt: { type: 'number', required: true },
+              },
+            },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const targetSessionId = String(args.targetSessionId ?? '').trim()
+        if (!targetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const action = String(args.action ?? '')
+        if (!['get', 'create', 'edit', 'pause', 'resume', 'complete', 'block'].includes(action)) {
+          throw new Error('`action` must be one of get, create, edit, pause, resume, complete, block')
+        }
+        const goals = ctx.get('goals')
+        if (goals === undefined) throw new Error('the goals service is unavailable; cannot control goal mode in this deployment')
+        const target = ctx.agents.get(targetSessionId)
+        if (target === undefined) {
+          throw new Error(`target session ${targetSessionId} is not live; wake it first with butler_send (butler_goal never resumes a cold session)`)
+        }
+        const actorSessionId = exec.agent?.session.id ?? 'unknown'
+        const prefixCode = (error) => {
+          if (error && typeof error === 'object' && typeof error.code === 'string' && error.code.length > 0) {
+            const message = String(error.message ?? '')
+            if (!message.includes(error.code)) {
+              try { error.message = `${error.code}: ${message}` } catch { /* keep original message */ }
+            }
+          }
+          return error
+        }
+        const audit = async (name, before, after) => {
+          try {
+            await goalAudit.put(randomUUID(), {
+              targetSessionId,
+              action: name,
+              ...(before === undefined ? {} : { beforePhase: before.phase, beforeRevision: before.revision }),
+              afterPhase: after.phase,
+              goalId: String(after.id),
+              afterRevision: after.revision,
+              actorSessionId,
+              at: Date.now(),
+            })
+          } catch (error) {
+            ctx.logger.warn('butler: failed to persist goal audit %s/%s: %o', targetSessionId, name, error)
+          }
+        }
+        try {
+          const before = goals.get(target)
+          if (action === 'get') {
+            return before === undefined
+              ? { sessionId: targetSessionId, exists: false }
+              : { sessionId: targetSessionId, exists: true, goal: summarizeGoal(before) }
+          }
+          if (action === 'create') {
+            const request = {}
+            if (args.objective !== undefined) request.objective = args.objective
+            if (args.maxGoalRounds !== undefined) request.maxGoalRounds = args.maxGoalRounds
+            const view = goals.create(target, request)
+            await audit('create', before, view)
+            return { sessionId: targetSessionId, exists: true, goal: summarizeGoal(view) }
+          }
+          if (before === undefined) {
+            const error = new Error(`GOAL_NOT_FOUND: session ${targetSessionId} has no current goal`)
+            error.code = 'GOAL_NOT_FOUND'
+            throw error
+          }
+          const ref = { id: before.id, revision: before.revision }
+          let view
+          if (action === 'edit') {
+            const request = {}
+            if (args.objective !== undefined) request.objective = args.objective
+            if (args.maxGoalRounds !== undefined) request.maxGoalRounds = args.maxGoalRounds
+            view = goals.edit(target, ref, request)
+          } else if (action === 'pause') {
+            view = goals.pause(target, ref)
+          } else if (action === 'resume') {
+            view = goals.resume(target, ref)
+          } else if (action === 'complete') {
+            view = goals.complete(target, ref)
+          } else {
+            const reason = args.blockedReason
+            const code = typeof reason?.code === 'string' && reason.code.trim().length > 0
+              ? reason.code.trim() : 'blocked-by-butler'
+            const message = typeof reason?.message === 'string' && reason.message.trim().length > 0
+              ? reason.message.trim() : 'Blocked by the registered butler'
+            view = goals.block(target, ref, { code, message })
+          }
+          await audit(action, before, view)
+          return { sessionId: targetSessionId, exists: true, goal: summarizeGoal(view) }
+        } catch (error) {
+          throw prefixCode(error)
+        }
+      },
+    }))
+    const offSessionFiles = ctx.tools.register(defineTool({
+      name: 'butler_session_files',
+      description: 'Read or maintain the TWO fixed per-session markdown files in the target session workspace: '
+        + '`.butler/sessions/<sid8>/handover.md` and `plan.md` (sid8 = first 8 characters after `session-`). '
+        + 'write/append initialize missing files from the fixed skeleton; write replaces the file (or writes the '
+        + 'fresh skeleton when content is omitted); append adds content at the end; read returns the current text; '
+        + 'list ensures both files exist and returns their paths and sizes. Evidence belongs in handover.md under '
+        + '## 证据 — do not create loose md files in the workspace root or .butler/evidence. '
+        + 'Restricted to the registered butler session. Path traversal in targetSessionId/file is rejected; '
+        + 'the target session must be live and is never auto-resumed.',
+      parameters: {
+        targetSessionId: {
+          type: 'string',
+          required: true,
+          description: 'Session id (from butler_report/butler_models). Must be live; its workspace owns .butler/sessions.',
+        },
+        action: {
+          type: 'string',
+          required: true,
+          enum: ['read', 'write', 'append', 'list'],
+          description: 'File operation.',
+        },
+        file: {
+          type: 'string',
+          enum: ['handover', 'plan'],
+          description: 'Which fixed file to read/write/append. Required for read/write/append; list returns both.',
+        },
+        content: {
+          type: 'string',
+          description: 'Markdown content for write/append. Omit on write to (re)write the fixed skeleton.',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            sessionId: { type: 'string', required: true },
+            sid8: { type: 'string', required: true },
+            action: { type: 'string', required: true },
+            file: { type: 'string' },
+            path: { type: 'string' },
+            exists: { type: 'boolean' },
+            content: { type: 'string' },
+            chars: { type: 'number' },
+            files: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  file: { type: 'string', required: true },
+                  path: { type: 'string', required: true },
+                  exists: { type: 'boolean', required: true },
+                  chars: { type: 'number', required: true },
+                },
+              },
+            },
+          },
+        },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      isConcurrencySafe: () => false,
+      async execute(args, exec) {
+        const targetSessionId = String(args.targetSessionId ?? '').trim()
+        if (!targetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
+        const sid8 = sessionShortId(targetSessionId)
+        if (sid8 === undefined) {
+          throw new Error(`invalid targetSessionId for session files (path traversal or unsupported characters): ${targetSessionId}`)
+        }
+        const action = String(args.action ?? '')
+        if (!['read', 'write', 'append', 'list'].includes(action)) {
+          throw new Error('`action` must be one of read, write, append, list')
+        }
+        const target = ctx.agents.get(targetSessionId)
+        if (target === undefined) {
+          throw new Error(`target session ${targetSessionId} is not live; open it first (butler_session_files never resumes a session)`)
+        }
+        const workspace = cwdOf(target.session)
+        if (typeof workspace !== 'string' || workspace.trim().length === 0) {
+          throw new Error(`target session ${targetSessionId} has no known workspace`)
+        }
+        const title = sessionTitleOf(target.session)
+        const now = new Date()
+        if (action === 'list') {
+          const files = []
+          for (const file of SESSION_FILES) {
+            const item = await ensureSessionMarkdown(workspace, targetSessionId, file, { title, now })
+            files.push({ file, path: item.relative, exists: true, chars: item.content.length })
+          }
+          return { sessionId: targetSessionId, sid8, action, files }
+        }
+        const file = String(args.file ?? '')
+        if (!SESSION_FILES.includes(file)) throw new Error('`file` must be "handover" or "plan"')
+        const location = sessionFileLocation(workspace, targetSessionId, file)
+        if (action === 'read') {
+          const content = await readSessionMarkdown(workspace, targetSessionId, file)
+          return {
+            sessionId: targetSessionId,
+            sid8,
+            action,
+            file,
+            path: location.relative,
+            exists: content !== undefined,
+            ...(content === undefined ? {} : { content }),
+          }
+        }
+        if (args.content !== undefined && typeof args.content !== 'string') {
+          throw new Error('`content` must be a string when provided')
+        }
+        if (action === 'write') {
+          const written = await writeSessionMarkdown(workspace, targetSessionId, file, args.content, { title, now })
+          return { sessionId: targetSessionId, sid8, action, file, path: written.relative, exists: true, chars: written.content.length }
+        }
+        const appended = await appendSessionMarkdown(workspace, targetSessionId, file, args.content, { title, now })
+        return { sessionId: targetSessionId, sid8, action, file, path: appended.relative, exists: true, chars: appended.content.length }
+      },
+    }))
     return () => {
       offReport()
       offSend()
@@ -1343,6 +2567,10 @@ export async function apply(ctx, config) {
       offDeleteWorkspace()
       offAnswerQuestion()
       offCompact()
+      offRepairTools()
+      offToolDiagnose()
+      offGoal()
+      offSessionFiles()
     }
   })
 
@@ -1355,12 +2583,20 @@ export async function apply(ctx, config) {
   // registration, root session only) and is persisted immediately.
   const migratedNote = new Map()
   ctx.effect(() => ctx.tools.guard((exec) => {
+    // 2026-12-14 incident: agent-initiated plugin_manager mutations can hang and
+    // leave include:butler disabled on disk. Block mutations for all agents;
+    // only the user (Plugins page / DSH restart) may reload plugins.
+    if (exec.name === 'plugin_manager' && exec.agent) {
+      const reason = pluginManagerGuardReason(exec.arguments?.action)
+      if (reason !== undefined) return reason
+    }
     if (exec.name !== 'butler_send' && exec.name !== 'butler_report'
       && exec.name !== 'butler_models' && exec.name !== 'butler_set_model'
       && exec.name !== 'butler_set_team' && exec.name !== 'butler_new_session'
       && exec.name !== 'butler_archive_session' && exec.name !== 'butler_restore_session'
       && exec.name !== 'butler_list_archived' && exec.name !== 'butler_delete_workspace' && exec.name !== 'butler_answer_question'
-      && exec.name !== 'butler_compact') return undefined
+      && exec.name !== 'butler_compact' && exec.name !== 'butler_repair_tools' && exec.name !== 'butler_tool_diagnose'
+      && exec.name !== 'butler_goal' && exec.name !== 'butler_session_files') return undefined
     if (!exec.agent) return 'butler tools require an owning agent session'
     const registry = domain.global.get()
     const caller = exec.agent
@@ -1373,17 +2609,48 @@ export async function apply(ctx, config) {
       registeredSessionId: registry.butlerSessionId,
       registeredCwd: registeredAgent === undefined ? undefined : cwdOf(registeredAgent.session),
       registeredAt: registry.registeredAt,
+      // A butler that is still live keeps the role: migration exists only for a
+      // fork/rewind that disposed the original agent. Without this gate any
+      // same-workspace session stole the identity (butler-identity-race.md).
+      registeredStillLive: registeredAgent !== undefined,
     })
     if (decision.action === 'migrate') {
+      const previousId = registry.butlerSessionId
+      const now = Date.now()
+      // Migration bounce: if the role was taken FROM this caller very recently,
+      // the previous migration was a misfire. Roll it back instead of
+      // widening the churn into a bidding war between two sessions.
+      const bounced = registry.migratedFrom === caller.session.id
+        && typeof registry.migratedAt === 'number'
+        && now - registry.migratedAt < IDENTITY_BOUNCE_MS
+      if (bounced) {
+        void domain.global.set({
+          butlerSessionId: previousId,
+          registeredAt: registry.registeredAt,
+          migratedFrom: registry.migratedFrom,
+          migratedAt: registry.migratedAt,
+        }).catch(error => ctx.logger.warn('butler: identity rollback failed to persist: %o', error))
+        return `butler identity restored to ${previousId}: this session took it ${Math.round((now - registry.migratedAt) / 1000)}s ago `
+          + 'and is handing it back, which means the earlier migration was a misfire. '
+          + `Use /butler in the intended session to choose the butler explicitly.`
+      }
       // Persist the new identity so it survives a restart, and remember to
       // tell the user on this session's next butler tool result.
       void domain.global.set({
         butlerSessionId: caller.session.id,
         registeredAt: registry.registeredAt,
-        migratedFrom: registry.butlerSessionId,
-        migratedAt: Date.now(),
+        migratedFrom: previousId,
+        migratedAt: now,
       }).catch(error => ctx.logger.warn('butler: identity migration failed to persist: %o', error))
-      migratedNote.set(caller.session.id, registry.butlerSessionId)
+      migratedNote.set(caller.session.id, previousId)
+      // An identity move silently redirects every future alert, so announce it
+      // to BOTH sessions instead of leaving a quiet `Note:` in one report.
+      const notice = `[butler 身份迁移] 管家身份已从 ${previousId} 自动迁移到 ${caller.session.id}`
+        + `\n原因：${decision.reason}`
+        + `\n时间：${new Date(now).toISOString()}`
+        + '\n此前投递给旧管家的告警不会自动补发。若这是误判，请在预期会话执行 /butler 重新指定。'
+      queueToButler(caller.session.id, notice)
+      ctx.logger.warn('butler: identity migrated %s -> %s (%s)', previousId, caller.session.id, decision.reason)
       return undefined
     }
     if (decision.action === 'deny') return decision.reason
@@ -1395,21 +2662,135 @@ export async function apply(ctx, config) {
   // or at turn end. A request that produced a chunk is SLOW, never stuck.
   const inflight = new Map()
 
+  /**
+   * Observe durable model-error evidence that does not pass through
+   * `agent/request-error`: an `assistant/attempt` finish error and the
+   * authoritative `turn/end` reason. Attempt errors only record (a retry may
+   * recover them); a failed `turn/end` alerts once per turn. Successful
+   * `assistant/message` events clear attempt markers so a recovered retry is
+   * not reported as an interrupted turn.
+   */
+  const inspectModelErrorEvent = (session, event) => {
+    try {
+      // A completed/aborted turn is clean: clear any in-turn marker so the next
+      // turn cannot inherit it (covers drivers that never emit idle→running).
+      const cleanTurnEnd = event?.type === 'turn/end' && event.data?.reason?.kind !== 'error'
+      const observed = cleanTurnEnd ? undefined : modelErrorFromEvent(event)
+      if (!cleanTurnEnd && !observed) return
+      const entry = healthOf(session.id)
+      if (cleanTurnEnd || observed.kind === 'assistant-message') {
+        if (entry.turnErrorAt !== undefined || entry.attemptErrorAt !== undefined) {
+          entry.turnErrorAt = undefined
+          entry.attemptErrorAt = undefined
+          persistHealth(session.id)
+        }
+        return
+      }
+      const now = Date.now()
+      const failure = observed.failure ?? {}
+      const code = String(failure.code ?? 'UNKNOWN')
+      const message = String(failure.message ?? '')
+      const recordFacts = () => {
+        entry.lastError = `${code}: ${message}`.slice(0, 300)
+        entry.lastErrorAt = now
+        entry.lastSeen = now
+        entry.lastErrorCode = code
+        if (typeof failure.status === 'number') entry.lastErrorStatus = failure.status
+        if (failure.requestId !== undefined) entry.lastErrorRequestId = String(failure.requestId)
+      }
+      if (observed.kind === 'attempt') {
+        entry.turnFailureCount = (Number(entry.turnFailureCount) || 0) + 1
+        entry.attemptErrorAt = now
+        entry.turnErrorAt = now
+        recordFacts()
+        persistHealth(session.id)
+        return
+      }
+      // turn/end: the authoritative end of a failed turn. `agent/turn-stopping`
+      // already ran BEFORE this event, so fall back to alerting directly here
+      // when it did not see the error.
+      recordFacts()
+      entry.turnFailureCount = Math.max(Number(entry.turnFailureCount) || 0, 1)
+      entry.turnErrorAt = undefined
+      entry.attemptErrorAt = undefined
+      const turn = observed.turn
+      if (turn !== undefined && entry.interruptedTurnAlertedTurn === turn) {
+        persistHealth(session.id)
+        return
+      }
+      if (turn !== undefined) entry.interruptedTurnAlertedTurn = turn
+      entry.errorEpisodeAlertedAt = now
+      // A failed turn also arms the existing recovery notice: the next
+      // successful stream chunk reports that model responses are back.
+      entry.alertedAt = now
+      persistHealth(session.id)
+      const agent = ctx.agents.get(session.id)
+      const route = entry.lastRoute || (agent ? formatRoute(agent.options) : '')
+      const failures = Number(entry.turnFailureCount) > 0
+        ? Number(entry.turnFailureCount)
+        : Math.max(1, Number(entry.consecutiveErrors) || 0)
+      queueToButler(session.id, formatInterruptedTurnAlert({
+        sessionId: session.id,
+        code,
+        status: failure.status,
+        message,
+        requestId: failure.requestId,
+        route,
+        consecutiveErrors: failures,
+        turn,
+        now,
+      }) + `\n工作区：${cwdOf(session) || 'unknown'}`)
+    } catch (error) {
+      ctx.logger.warn('butler: model error event handling failed for %s: %o', session.id, error)
+    }
+  }
+
   // Health sentinel: observe only; the request-error waterfall decision stays
   // with its owner. Every mutation persists so restarts keep the baseline.
   ctx.effect(() => {
     const offs = []
+    // Session events are the durable source of truth for question calls and
+    // replies. The global mode is required because sessions are not children of
+    // this plugin's context. A snapshot on mount covers cards that were already
+    // waiting when the listener was installed.
+    offs.push(ctx.on('session/event', (session, event) => {
+      inspectQuestionEvent(session, event)
+      inspectModelErrorEvent(session, event)
+    }, { global: true }))
+    for (const agent of ctx.agents.list()) {
+      try {
+        scanPendingQuestionEvents(agent.session, agent.session.snapshotEvents())
+      } catch (error) {
+        ctx.logger.warn('butler: could not scan existing question calls for %s: %o', agent.session.id, error)
+      }
+      void provisionSessionFiles(agent)
+    }
+    offs.push(ctx.on('agent/created', ({ agent }) => {
+      try { scanPendingQuestionEvents(agent.session, agent.session.snapshotEvents()) }
+      catch (error) { ctx.logger.warn('butler: could not scan resumed questions for %s: %o', agent.session.id, error) }
+      // Every root session gets its two fixed files as soon as it exists.
+      void provisionSessionFiles(agent)
+    }, { global: true }))
     offs.push(ctx.on('agent/request-error', (payload, next) => {
       const entry = healthOf(payload.agent.session.id)
       entry.consecutiveErrors += 1
       entry.lastError = `${payload.failure.code}: ${payload.failure.message}`.slice(0, 300)
       entry.lastErrorAt = Date.now()
       entry.lastSeen = Date.now()
+      // Structured facts for the interrupted-turn alert, which must name the
+      // code/status/requestId even when the threshold alert never fires.
+      entry.turnErrorAt = entry.lastErrorAt
+      entry.lastErrorCode = String(payload.failure.code ?? 'UNKNOWN')
+      if (typeof payload.failure.status === 'number') entry.lastErrorStatus = payload.failure.status
+      if (payload.failure.requestId !== undefined) entry.lastErrorRequestId = String(payload.failure.requestId)
       // Attribute the failure to the route actually used for THIS request.
       const route = entry.lastRoute || formatRoute(payload.agent.options)
       persistHealth(payload.agent.session.id)
       // The host already retried (5 attempts, ~60s); reaching the threshold
       // means it is about to give up, so this one is worth the user's time.
+      // This threshold alarm stays as the "still failing mid-turn" backstop;
+      // the interrupted-turn alarm in `agent/turn-stopping` covers the single
+      // error that already ended a turn.
       if (entry.consecutiveErrors === config.errorAlertThreshold) {
         entry.alertedAt = entry.lastErrorAt
         persistHealth(payload.agent.session.id)
@@ -1461,6 +2842,12 @@ export async function apply(ctx, config) {
       entry.lastError = String(payload.error && payload.error.message || payload.error).slice(0, 300)
       entry.lastErrorAt = Date.now()
       entry.lastSeen = Date.now()
+      // The machine reports a failure here even when it has no in-turn position
+      // for a durable record. It still ends the turn, so the interrupted-turn
+      // alarm must see it; without this marker a non-request error would finish
+      // a turn silently.
+      entry.turnErrorAt = entry.lastErrorAt
+      if (entry.consecutiveErrors === 0) entry.consecutiveErrors = 1
       persistHealth(payload.agent.session.id)
     }))
     offs.push(ctx.on('agent/pre-step', (payload, next) => {
@@ -1514,9 +2901,65 @@ export async function apply(ctx, config) {
     }))
     offs.push(ctx.on('agent/turn-stopping', (payload) => {
       // Turn end promotes the session to idle explicitly (see observeTurnStopping).
-      inflight.delete(payload.agent.session.id)
-      health.set(payload.agent.session.id, observeTurnStopping(healthOf(payload.agent.session.id), Date.now()))
-      persistHealth(payload.agent.session.id)
+      const stoppingId = payload.agent.session.id
+      inflight.delete(stoppingId)
+      // Read the error facts BEFORE observeTurnStopping: that helper resets
+      // `consecutiveErrors` to 0 as part of promoting the session to idle, so
+      // reading it afterwards would always look clean.
+      const beforeStop = healthOf(stoppingId)
+      const errorsAtStop = Number(beforeStop.consecutiveErrors) || 0
+      const errorAtStop = beforeStop.turnErrorAt
+      // Only a marker from THIS turn counts. `consecutiveErrors` can carry a
+      // previous turn's re-seated count and must never make a clean turn look
+      // interrupted.
+      const turnHadError = errorAtStop !== undefined && errorAtStop > 0
+      const failureCount = Number(beforeStop.turnFailureCount) > 0
+        ? Number(beforeStop.turnFailureCount)
+        : Math.max(errorsAtStop, turnHadError ? 1 : 0)
+      health.set(stoppingId, observeTurnStopping(healthOf(stoppingId), Date.now()))
+      const stoppingEntry = healthOf(stoppingId)
+      // Re-seat the error facts observeTurnStopping just cleared, so the alert
+      // below and the episode dedupe both see the real state.
+      stoppingEntry.turnErrorAt = errorAtStop
+      stoppingEntry.attemptErrorAt = undefined
+      if (turnHadError) stoppingEntry.consecutiveErrors = errorsAtStop
+      persistHealth(stoppingId)
+      // A turn that ENDED while the session still carried model errors means the
+      // host's own retries did not recover it: the user lost this turn's work.
+      // Report that even for a SINGLE error (the threshold alert only fires at
+      // `errorAlertThreshold` consecutive failures, which silently missed
+      // session-a1824596: one error, turn ended, no alert).
+      if (errorInterruptDue(stoppingEntry, turnHadError, payload.turn)) {
+        const alertedAt = Date.now()
+        stoppingEntry.interruptedTurnAlertedTurn = payload.turn
+        stoppingEntry.errorEpisodeAlertedAt = alertedAt
+        stoppingEntry.alertedAt = alertedAt
+        persistHealth(stoppingId)
+        const route = stoppingEntry.lastRoute || formatRoute(payload.agent.options)
+        const rawLastError = String(stoppingEntry.lastError || '')
+        const codePrefix = stoppingEntry.lastErrorCode ? `${stoppingEntry.lastErrorCode}: ` : ''
+        const alertMessage = codePrefix && rawLastError.startsWith(codePrefix)
+          ? rawLastError.slice(codePrefix.length) : rawLastError
+        queueToButler(stoppingId, formatInterruptedTurnAlert({
+          sessionId: stoppingId,
+          code: stoppingEntry.lastErrorCode,
+          status: stoppingEntry.lastErrorStatus,
+          message: alertMessage,
+          requestId: stoppingEntry.lastErrorRequestId,
+          route,
+          consecutiveErrors: failureCount,
+          turn: payload.turn,
+          now: alertedAt,
+        }) + `\n工作区：${cwdOf(payload.agent.session) || 'unknown'}`)
+      }
+      // A clean turn re-arms the episode so the NEXT interrupted turn reports.
+      if (!turnHadError) {
+        stoppingEntry.errorEpisodeAlertedAt = undefined
+        stoppingEntry.turnErrorAt = undefined
+        stoppingEntry.attemptErrorAt = undefined
+        stoppingEntry.turnFailureCount = 0
+        persistHealth(stoppingId)
+      }
       // A dispatched session finished a turn: wake the butler so it can report
       // to the user proactively instead of waiting to be asked. ALL briefs this
       // turn consumed are reported in ONE alert: briefs sent while the target
@@ -1525,7 +2968,7 @@ export async function apply(ctx, config) {
       // of near-identical notifications (the 12:39 four-alert incident), each
       // carrying the original brief text. Ids replace that text; detail lives
       // in the outbox. Different turns still alert independently.
-      const targetId = payload.agent.session.id
+      const targetId = stoppingId
       const pendingKeys = watchKeysOf(targetId)
       if (pendingKeys.length > 0) {
         const messageIds = []
@@ -1593,14 +3036,39 @@ export async function apply(ctx, config) {
         // model call), so the brief can be delivered without the user first
         // opening the session by hand. The handle is retained so the session
         // stays live and visible in the sidebar until the plugin unloads.
-        if (message.status === 'pending') {
-          try {
-            const handle = await ctx.agents.resume({ resumeSessionId: message.targetSessionId })
-            warmed.set(message.targetSessionId, handle)
-            continue // deliver on the next pass, now that the target is live
-          } catch (error) {
-            ctx.logger.warn('butler: could not resume cold target %s: %o', message.targetSessionId, error)
-            continue
+        let handle
+        try {
+          await outbox.update(key, current => current.status === 'pending'
+            ? { ...current, attempts: (current.attempts || 0) + 1 } : current)
+          if (outbox.get(key)?.status !== 'pending') continue
+          const presets = ctx.get('agentPresets')
+          handle = await ctx.agents.resume({
+            resumeSessionId: message.targetSessionId,
+            setup: async (agentCtx, agent) => {
+              if (presets) await presets.mount(agentCtx, presets.presetForSession(agent.session) ?? undefined)
+            },
+          })
+          const agent = handle.agent
+          const presetId = presets?.presetForSession(agent.session)
+          const health = toolSetHealth(ctx.tools.definitions(agent).map(definition => definition.name))
+          // Restrictive presets can intentionally omit core tools. Only enforce
+          // this invariant for standard; leave other presets in their recorded mode.
+          if (presetId === 'standard' && !health.ok) {
+            throw new Error(`standard preset missing core tools: ${health.missing.join(', ')}`)
+          }
+          warmed.set(message.targetSessionId, handle)
+          handle = undefined // ownership transferred to warmed
+          await outbox.update(key, current => current.status === 'pending'
+            ? { ...current, attempts: 0 } : current)
+        } catch (error) {
+          ctx.logger.warn('butler: could not resume/verify cold target %s: %o', message.targetSessionId, error)
+          if (handle) await handle.dispose().catch(disposeError =>
+            ctx.logger.warn('butler: could not release failed resume %s: %o', message.targetSessionId, disposeError))
+          const current = outbox.get(key)
+          if (current?.status === 'pending' && current.attempts >= MAX_ATTEMPTS) {
+            await outbox.update(key, row => row.status === 'pending' ? { ...row, status: 'failed' } : row)
+            void queueToButler(message.targetSessionId,
+              `[butler resume blocked] ${message.targetSessionId}: ${String(error).slice(0, 300)}`)
           }
         }
         continue
@@ -1619,7 +3087,14 @@ export async function apply(ctx, config) {
       try {
         // Persist the delivery intent BEFORE steering: a crash in between
         // recovers to pending on activation (at-least-once, attempt-capped).
-        await outbox.update(key, current => ({ ...current, status: 'delivering', attempts: (current.attempts || 0) + 1 }))
+        await outbox.update(key, current => current.status === 'pending'
+          ? { ...current, status: 'delivering', attempts: (current.attempts || 0) + 1 } : current)
+        const resolutionKey = message.dedupeKey ?? key
+        if (resolvedQuestionAlerts.has(resolutionKey)) await cancelQuestionAlert(key)
+        if (resolvedQuestionAlerts.has(resolutionKey) || outbox.get(key)?.status !== 'delivering') {
+          if (shouldWatch) await disarmWatch(message.id)
+          continue
+        }
         // steer delivers at the target's NEXT STEP BOUNDARY while running
         // (seconds), and starts a turn when idle.
         target.steer(createUserMessage({
@@ -1789,6 +3264,9 @@ export async function apply(ctx, config) {
         const previousButler = previous.butlerSessionId || ''
         const now = Date.now()
         await domain.global.set({ butlerSessionId: agent.session.id, registeredAt: now })
+         // Cards can predate the /butler registration. Reconcile all live logs
+         // now that a recipient exists; durable dedupe prevents repeats.
+         scanAllLiveQuestions()
         registerRole(agent)
         // Tell the displaced butler why it lost the tools, so it does not sit
         // there wondering (its next butler_* call would just be denied).

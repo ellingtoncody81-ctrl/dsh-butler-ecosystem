@@ -12,7 +12,166 @@ import {
   failureAdvice, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice,
   formatCompletionAlert, shortId,
   CORE_TOOLS, toolSetHealth, toolSetAlertDue, formatToolSetAlert,
+  toolRepairRefusal, formatToolRepairResult,
+  errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter,
+  butlerQuestionAnswer, credentialFailure, credentialState,
+  modelErrorFromEvent, piAiErrorAdvice, TOOL_CONVENTIONS_SECTION,
+  SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
+  extractMarkdownSection, handoverStatusSummary, pluginManagerGuardReason,
 } from './logic.js'
+
+test('global tool-conventions section is short and keeps the playwright boundary', () => {
+  const section = TOOL_CONVENTIONS_SECTION
+  assert.equal(section.name, 'butler:conventions')
+  assert.equal(section.order, 9200)
+  assert.ok(section.order < 9300, 'sorts before the butler role section (9300)')
+  assert.match(section.text, /mcp__playwright__\*/)
+  assert.match(section.text, /只用于联网浏览/, 'says Playwright is network-only')
+  for (const tool of ['read', 'glob', 'grep', 'write', 'edit', 'pwsh']) {
+    assert.match(section.text, new RegExp(`\\b${tool}\\b`), `names local tool ${tool}`)
+  }
+  assert.match(section.text, /SVG\/PNG\/HTML/)
+  assert.match(section.text, /系统默认程序打开/)
+  assert.match(section.text, /不要起浏览器自动化/)
+  assert.match(section.text, /browser_run_code_unsafe/)
+  assert.match(section.text, /import\('node:fs'\)/)
+  assert.match(section.text, /## 会话文件约定/)
+  assert.match(section.text, /\.butler\/sessions\/<session-id前8位>\//)
+  assert.match(section.text, /handover\.md/)
+  assert.match(section.text, /plan\.md/)
+  assert.match(section.text, /不要在工作区根目录或 `\.butler\/evidence\/` 新建散装 md/)
+  assert.match(section.text, /插件重载只能靠用户重启 DSH/)
+  assert.match(section.text, /不要调 `plugin_manager`/)
+  assert.ok(section.text.length <= 560, `kept short for every request (${section.text.length} chars)`)
+})
+
+test('plugin_manager guard allows read-only actions but refuses agent-initiated mutations', () => {
+  for (const action of ['list_plugins', 'list_bundles', 'list_version_exemptions']) {
+    assert.equal(pluginManagerGuardReason(action), undefined, `${action} remains allowed`)
+  }
+  for (const action of ['set_plugin', 'set_bundle', 'install_bundle', 'remove_bundle',
+    'set_version_exemption', undefined, '']) {
+    const reason = pluginManagerGuardReason(action)
+    assert.match(reason, /plugin_manager mutations are disabled/)
+    assert.match(reason, /restart DSH/)
+    assert.match(reason, /Plugins page/)
+  }
+})
+
+test('sessionShortId accepts real ids and rejects path traversal', () => {
+  assert.equal(sessionShortId('session-1bbea007-7e73-4340-985b-7d38d440f403'), '1bbea007')
+  assert.equal(sessionShortId('a2fe8920-d8b4-48ad-a7e2-1c3de7d64ebd'), 'a2fe8920')
+  for (const bad of ['../../etc/passwd', 'session-../../etc/passwd', '..\\..\\x', '', undefined, 'session-a/b', 'session-..']) {
+    assert.equal(sessionShortId(bad), undefined, `reject ${String(bad)}`)
+  }
+  assert.deepEqual([...SESSION_FILES], ['handover', 'plan'])
+})
+
+test('sessionFileSkeleton produces the fixed handover and plan skeletons', () => {
+  const now = Date.UTC(2026, 11, 14, 12, 0, 0)
+  const sessionId = 'session-1bbea007-7e73-4340-985b-7d38d440f403'
+  const handover = sessionFileSkeleton('handover', { sessionId, title: '测试会话', now })
+  assert.match(handover, /^# 交接 — 测试会话/)
+  assert.match(handover, /- 会话：session-1bbea007-7e73-4340-985b-7d38d440f403/)
+  assert.match(handover, /- 更新：2026-12-14T12:00:00\.000Z/)
+  for (const heading of ['目标', '当前状态', '关键决策', '待办', '坑与失败尝试', '证据']) {
+    assert.match(handover, new RegExp(`^## ${heading}$`, 'm'), `handover section ${heading}`)
+  }
+  assert.match(handover, /^- 已验证：$/m)
+  assert.match(handover, /^- 未验证：$/m)
+  assert.match(handover, /^- 阻塞：$/m)
+  const plan = sessionFileSkeleton('plan', { sessionId, title: '测试会话', now })
+  assert.match(plan, /^# 计划 — 测试会话/)
+  assert.match(plan, /- 会话：session-1bbea007-/)
+  assert.match(plan, /^\| # \| 步骤 \| 状态 \| 备注 \|$/m)
+  assert.match(plan, /^\|---\|------\|------\|------\|$/m)
+  assert.match(plan, /^\| 1 \|  \| ⏳ \|  \|$/m)
+  assert.match(plan, /^## 变更记录$/m)
+  assert.equal(sessionFileSkeleton('other', {}), '')
+})
+
+test('refreshSessionFileMeta and handoverStatusSummary handle updates and empty status', () => {
+  const sessionId = 'session-1bbea007-x'
+  const skeleton = sessionFileSkeleton('handover', { sessionId, title: '旧标题', now: 0 })
+  assert.equal(handoverStatusSummary(skeleton), '—', 'empty skeleton sections summarize as —')
+  const refreshed = refreshSessionFileMeta(skeleton, 'handover', { title: '新标题', now: 1000 })
+  assert.match(refreshed, /^# 交接 — 新标题/)
+  assert.match(refreshed, /- 更新：1970-01-01T00:00:01\.000Z/)
+  const filled = skeleton
+    .replace('- 已验证：', '- 已验证：单测通过')
+    .replace('- 未验证：', '- 未验证：真机')
+    .replace('- 阻塞：', '- 阻塞：HMR 重载')
+  assert.equal(handoverStatusSummary(filled), '已验证：单测通过；未验证：真机；阻塞：HMR 重载')
+  assert.equal(extractMarkdownSection(filled, '当前状态').includes('单测通过'), true)
+  assert.equal(extractMarkdownSection(filled, '目标'), '')
+  assert.equal(handoverStatusSummary('no heading here'), '—')
+  assert.ok(handoverStatusSummary(`## 当前状态\n- 已验证：${'x'.repeat(400)}`).length <= 161)
+})
+
+test('butlerQuestionAnswer maps labels to selected and other text to custom for every question', () => {
+  const questions = [
+    { id: 'a', question: 'Pick', options: [{ label: 'Red' }, { label: 'Blue' }] },
+    { id: 'b', question: 'Say', detail: 'free text' },
+  ]
+  assert.deepEqual(butlerQuestionAnswer(questions, ['Blue', 'hi']), {
+    answers: [{ id: 'a', selected: ['Blue'] }, { id: 'b', selected: [], custom: 'hi' }],
+  })
+  assert.equal(butlerQuestionAnswer(questions, ['Blue']), undefined)
+  assert.equal(butlerQuestionAnswer([], []), undefined)
+  assert.equal(butlerQuestionAnswer([{ id: 'x', intent: { kind: 'approval' } }], ['Allow']), undefined)
+})
+
+test('question delegation requires one exact, non-authority owner rule and an offered answer', () => {
+  const q = { id: 'test', question: 'Choose a color', options: [{ label: 'Red' }, { label: 'Blue' }] }
+  const rule = { sessionId: 's', questionId: q.id, question: q.question, answer: 'Blue' }
+  assert.equal(authorizedQuestionAnswer([rule], 's', [q]), 'Blue')
+  assert.equal(authorizedQuestionAnswer([], 's', [q]), undefined)
+  assert.equal(authorizedQuestionAnswer([rule], 'other', [q]), undefined)
+  assert.equal(authorizedQuestionAnswer([rule, rule], 's', [q]), undefined)
+  assert.equal(authorizedQuestionAnswer([rule], 's', [q, q]), undefined)
+  assert.equal(authorizedQuestionAnswer([rule], 's', [{ ...q, question: 'Other' }]), undefined)
+  assert.equal(authorizedQuestionAnswer([rule], 's', [{ ...q, intent: { kind: 'approval' } }]), undefined)
+  assert.equal(authorizedQuestionAnswer([rule], 's', [{ ...q, intent: { kind: 'plan-review' } }]), undefined)
+  assert.equal(authorizedQuestionAnswer([rule], 's', [{ ...q, options: [{ label: 'Red' }] }]), undefined)
+})
+
+test('question waiter resolves at most once and performs cleanup', async () => {
+  const controller = new AbortController()
+  let cleaned = 0
+  const waiter = createQuestionWaiter({ signal: controller.signal, timeoutMs: 1_000, onFinish: () => cleaned++ })
+  const reply = { answers: [{ id: 'test', selected: ['Blue'] }] }
+  assert.equal(waiter.answer(reply), true)
+  assert.equal(waiter.answer(reply), false)
+  assert.equal(waiter.delegate(), false)
+  controller.abort()
+  assert.equal(await waiter.result, reply)
+  assert.equal(cleaned, 1)
+})
+
+test('question waiter delegates on timeout or unload and rejects on abort', async () => {
+  const controller = new AbortController()
+  let cleaned = 0
+  const make = timeoutMs => createQuestionWaiter({ signal: controller.signal, timeoutMs, onFinish: () => cleaned++ })
+  const timed = make(1)
+  assert.equal(await timed.result, undefined)
+  assert.equal(timed.answer({}), false)
+  const unloaded = make(1_000)
+  assert.equal(unloaded.delegate(), true)
+  assert.equal(await unloaded.result, undefined)
+  const aborted = make(1_000)
+  controller.abort()
+  await assert.rejects(aborted.result, { name: 'AbortError' })
+  assert.equal(aborted.answer({}), false)
+  assert.equal(cleaned, 3)
+})
+
+test('question waiter refuses a late answer even before the timer runs', async () => {
+  let now = 10
+  const waiter = createQuestionWaiter({ signal: new AbortController().signal, timeoutMs: 90, now: () => now, onFinish() {} })
+  now = 100
+  assert.equal(waiter.answer({}), false)
+  assert.equal(await waiter.result, undefined)
+})
 
 const MIN = 60000
 
@@ -100,6 +259,23 @@ test('idle→running resets the current-turn baseline (false-stall regression)',
   const runningMs = runningTimeOf(running, alertTime)
   assert.equal(Math.round(runningMs / MIN), 3, 'only the current turn counts (~3 min)')
   assert.equal(stallDue(running, alertTime, 15), false, 'must NOT alert despite ~15 min since last turn end')
+})
+
+test('a new turn clears stale in-turn failure markers; repeated running keeps them', () => {
+  const base = {
+    sessionId: 's', lastStatus: 'idle', turnErrorAt: 123, attemptErrorAt: 124, turnFailureCount: 2,
+    consecutiveErrors: 5,
+  }
+  const running = observeStatus(base, 'running', 200)
+  assert.equal(running.turnErrorAt, undefined)
+  assert.equal(running.attemptErrorAt, undefined)
+  assert.equal(running.turnFailureCount, 0)
+  assert.equal(running.consecutiveErrors, 0, 'a new turn starts a fresh error streak')
+  const restored = observeStatus({ ...running, consecutiveErrors: 2, turnErrorAt: 250 }, 'running', 260)
+  assert.equal(restored.consecutiveErrors, 2, 'same-turn repeated running keeps this turn error count')
+  const withinTurn = observeStatus({ ...running, turnErrorAt: 250, turnFailureCount: 1 }, 'running', 260)
+  assert.equal(withinTurn.turnErrorAt, 250, 'a repeated running status is still the same turn')
+  assert.equal(withinTurn.turnFailureCount, 1)
 })
 
 test('stallDue fires only after the current turn itself exceeds the threshold', () => {
@@ -263,9 +439,32 @@ test('butlerIdentityDecision allows the registered butler itself', () => {
 })
 
 test('butlerIdentityDecision migrates identity across a fork', () => {
-  const decision = butlerIdentityDecision({ ...REG, ...forkedCaller })
+  // The genuine fork case: the registered butler's agent is GONE.
+  const decision = butlerIdentityDecision({ ...REG, ...forkedCaller, registeredStillLive: false })
   assert.equal(decision.action, 'migrate', 'a later root session in the same cwd inherits the role')
   assert.match(decision.reason, /migrated/)
+})
+
+// The 2026-12-14 incident: a developer session in the SAME workspace took the
+// identity from a healthy butler for 73 seconds and swallowed its alerts.
+test('butlerIdentityDecision refuses to take the role from a LIVE butler', () => {
+  const stolen = butlerIdentityDecision({ ...REG, ...forkedCaller, registeredStillLive: true })
+  assert.equal(stolen.action, 'deny', 'a live butler keeps the role; no migration')
+  assert.match(stolen.reason, /still live/)
+  assert.match(stolen.reason, new RegExp(REG.registeredSessionId), 'names the real butler')
+  // An unknown liveness must behave like live: never migrate on a guess.
+  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller }).action, 'deny',
+    'unreported liveness is treated as live')
+})
+
+test('two live same-workspace sessions never bid for the butler role', () => {
+  // Both satisfy every legacy condition (root, same cwd, created after
+  // registration); only liveness separates them.
+  const butler = { ...REG, registeredStillLive: true }
+  assert.equal(butlerIdentityDecision({ ...butler, ...forkedCaller }).action, 'deny')
+  assert.equal(butlerIdentityDecision({
+    ...butler, callerSessionId: 'session-other', callerCreatedAt: 900_000,
+  }).action, 'deny')
 })
 
 test('butlerIdentityDecision never grants the role from nothing', () => {
@@ -277,13 +476,15 @@ test('butlerIdentityDecision never grants the role from nothing', () => {
 })
 
 test('butlerIdentityDecision denies subagents, other cwds, and older sessions', () => {
-  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerIsRoot: false }).action, 'deny',
+  // All of these isolate the pre-existing checks, so liveness is explicitly off.
+  const dead = { ...REG, ...forkedCaller, registeredStillLive: false }
+  assert.equal(butlerIdentityDecision({ ...dead, callerIsRoot: false }).action, 'deny',
     'a subagent must never seize the role')
-  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerCwd: 'C:\\other' }).action, 'deny',
+  assert.equal(butlerIdentityDecision({ ...dead, callerCwd: 'C:\\other' }).action, 'deny',
     'a different workspace is not a continuation')
-  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerCreatedAt: 500_000 }).action, 'deny',
+  assert.equal(butlerIdentityDecision({ ...dead, callerCreatedAt: 500_000 }).action, 'deny',
     'a session older than the registration is not a fork of it')
-  assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerCreatedAt: undefined }).action, 'deny',
+  assert.equal(butlerIdentityDecision({ ...dead, callerCreatedAt: undefined }).action, 'deny',
     'unknown creation time never migrates')
 })
 // ---------------------------------------------------------------------------
@@ -315,6 +516,98 @@ test('failureAdvice maps every requested failure class to an actionable line', (
   // Unknown codes still get usable advice rather than an empty string.
   assert.ok(failureAdvice('SOMETHING_NEW').length > 0)
   assert.ok(failureAdvice(undefined).length > 0)
+})
+
+test('credentialFailure flags missing/expired API keys and account sign-in failures', () => {
+  for (const code of ['AUTH', 'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL',
+    'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID']) {
+    assert.equal(credentialFailure(code), true, code)
+  }
+  assert.equal(credentialFailure('UNKNOWN', 401), true)
+  assert.equal(credentialFailure('UNKNOWN', 403), true)
+  assert.equal(credentialFailure('SERVER', 503), false)
+  assert.equal(credentialFailure('TIMEOUT'), false)
+  assert.equal(credentialFailure('PI_AI_ERROR', undefined,
+    'llm-deepseek: no API key for provider route "deepseek-official"'), true,
+  'PI_AI_ERROR wrapping a missing-key message is still a credential failure')
+  assert.equal(credentialFailure('PI_AI_ERROR', undefined,
+    'Upstream response stream was interrupted'), false)
+})
+
+test('PI_AI_ERROR is classified by its provider message rather than a generic retry', () => {
+  const interrupted = piAiErrorAdvice('Upstream response stream was interrupted')
+  assert.match(interrupted, /上游流中断/)
+  assert.match(interrupted, /中转站|服务端/)
+  assert.match(interrupted, /重试/)
+  assert.match(piAiErrorAdvice('The server had an error while processing your request'), /服务端 500/)
+  const missingKey = piAiErrorAdvice('llm-deepseek: no API key for provider route "deepseek-official"; store DEEPSEEK_API_KEY')
+  assert.match(missingKey, /缺凭据/)
+  assert.match(missingKey, /模型页/)
+  assert.match(missingKey, /API key/)
+  assert.match(piAiErrorAdvice('The supported API model names are A, B, but you passed C'), /模型名不被该 provider 支持/)
+  const unknown = piAiErrorAdvice('mystery relay failure 42')
+  assert.match(unknown, /mystery relay failure 42/)
+  assert.match(unknown, /重试或换路由/)
+  // failureAdvice routes PI_AI_ERROR through the same message-specific table.
+  assert.match(failureAdvice('PI_AI_ERROR', undefined, 'Upstream response stream was interrupted'), /上游流中断/)
+})
+
+test('modelErrorFromEvent extracts the real session-1bbea007 seq 1052/1054 failure shapes', () => {
+  const attempt = {
+    type: 'assistant/attempt',
+    data: {
+      turn: 3,
+      step: 48,
+      stream: [
+        { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } },
+        { type: 'chunk', chunk: { type: 'finish', reason: {
+          kind: 'error', failure: { message: 'Upstream response stream was interrupted', code: 'PI_AI_ERROR' },
+        } } },
+      ],
+    },
+  }
+  const turnEnd = {
+    type: 'turn/end',
+    data: { turn: 3, reason: { kind: 'error', error: {
+      message: 'Upstream response stream was interrupted', code: 'PI_AI_ERROR',
+    } } },
+  }
+  assert.deepEqual(modelErrorFromEvent(attempt), {
+    kind: 'attempt', turn: 3, failure: { message: 'Upstream response stream was interrupted', code: 'PI_AI_ERROR' },
+  })
+  assert.deepEqual(modelErrorFromEvent(turnEnd), {
+    kind: 'turn-end', turn: 3, failure: { message: 'Upstream response stream was interrupted', code: 'PI_AI_ERROR' },
+  })
+  assert.deepEqual(modelErrorFromEvent({ type: 'assistant/message', data: { turn: 3 } }),
+    { kind: 'assistant-message', turn: 3 })
+  assert.equal(modelErrorFromEvent({ type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } }), undefined)
+  assert.equal(modelErrorFromEvent({ type: 'assistant/attempt', data: { stream: [
+    { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'stop' } } },
+  ] } }), undefined)
+})
+
+test('credentialState refuses a route whose declared key is not configured', () => {
+  assert.deepEqual(credentialState({ apiKeyEnv: 'DEEPSEEK_API_KEY' }, { configuredRefs: [] }),
+    { status: 'missing', refs: ['DEEPSEEK_API_KEY'], oauth: false })
+  assert.equal(credentialState({ apiKeyEnv: 'DEEPSEEK_API_KEY' },
+    { configuredRefs: ['DEEPSEEK_API_KEY'] }).status, 'ok')
+  assert.equal(credentialState({ apiKeyEnv: 'A_API_KEY' },
+    { configuredRefs: ['OTHER_KEY'] }).status, 'missing',
+  'a configured unrelated key does not authenticate this route')
+  assert.equal(credentialState({}, { configuredRefs: ['DEEPSEEK_API_KEY'] }).status, 'unknown',
+    'a route with no declared credential requirement is not assumed broken')
+})
+
+test('credentialState checks native-auth env vars and OAuth before calling a route missing', () => {
+  const nativeAuth = { env: ['OPENAI_API_KEY', 'OTHER_KEY'], oauth: true }
+  assert.equal(credentialState({ nativeAuth }, { configuredRefs: ['OPENAI_API_KEY'] }).status, 'ok')
+  assert.equal(credentialState({ nativeAuth }, { oauthConfigured: true }).status, 'ok')
+  const missing = credentialState({ nativeAuth }, { configuredRefs: [] })
+  assert.equal(missing.status, 'missing')
+  assert.equal(missing.oauth, true)
+  assert.deepEqual(missing.refs, ['OPENAI_API_KEY', 'OTHER_KEY'])
+  assert.equal(credentialState({ apiKeyEnv: 'KEY' }, { configuredRefs: [], oauthConfigured: true }).status,
+    'missing', 'an explicit apiKeyEnv does not fall back to OAuth')
 })
 
 test('the 2-minute outage scenario: TIMEOUT repeats classify identically and never flip class', () => {
@@ -609,7 +902,7 @@ test('toolSetAlertDue: one alert per episode, re-armed by recovery', () => {
   assert.equal(toolSetAlertDue(bad, 'ok'), true)
 })
 
-test('formatToolSetAlert names the session, the missing tools, and the recovery advice', () => {
+test('formatToolSetAlert names the session, the missing tools, and the diagnostic advice', () => {
   const health = toolSetHealth(['butler_report', 'working_directory'])
   const text = formatToolSetAlert({
     sessionId: 'session-8ff256ba-7fe6-4df1-8491-484d83338c78',
@@ -623,10 +916,14 @@ test('formatToolSetAlert names the session, the missing tools, and the recovery 
   assert.match(text, /pwsh/)
   assert.match(text, /read/)
   assert.match(text, /当前工具数：2/)
-  assert.match(text, /不要新开会话/)
   assert.match(text, /2026-12-14 05:50:51/)
-  // The first report's advice ("start a new session") must not come back: the
-  // incident self-healed at seq=4963 after three turns in the SAME session.
+  // The remedy is diagnosis first, then a DSH restart — NOT "send another message".
+  assert.match(text, /butler_tool_diagnose/)
+  assert.match(text, /重启 DSH/)
+  // Superseded claims that were proven wrong by session-8ff256ba: three resumes,
+  // two of them still degraded (.butler/evidence/tool-recovery-round3.md).
+  assert.doesNotMatch(text, /1-3 轮内自愈/)
+  assert.doesNotMatch(text, /再发一条消息/)
   assert.doesNotMatch(text, /请新开会话/)
 })
 
@@ -636,4 +933,100 @@ test('formatToolSetAlert marks a non-fatal degradation distinctly', () => {
   })
   assert.match(text, /非致命/)
   assert.match(text, /缺 1 个核心工具/)
+})
+
+// ---------------------------------------------------------------------------
+// Interrupted-turn error alert (session-a1824596: one error, turn ended, silent)
+// ---------------------------------------------------------------------------
+
+test('errorInterruptDue: a single error that ENDED a turn alerts (the a1824596 miss)', () => {
+  // Real health record shape when the incident was noticed:
+  //   consecutiveErrors: 1, lastError: "The server had an error while processing
+  //   your request.", lastRoute: "rubish/gpt-6.2-sol@high", lastStatus: "idle"
+  const entry = { consecutiveErrors: 1, turnErrorAt: 1_797_000_000_000 }
+  assert.equal(errorInterruptDue(entry, true), true,
+    'one error + turn stopped must alert without reaching the 3-error threshold')
+})
+
+test('errorInterruptDue: an error the host retried away does NOT alert', () => {
+  // The turn kept going (no turn-stopping with pending errors), so turnHadError
+  // is false. This is the over-report case the threshold rule existed for.
+  assert.equal(errorInterruptDue({ consecutiveErrors: 2, turnErrorAt: 1 }, false), false)
+})
+
+test('errorInterruptDue: a clean turn never alerts', () => {
+  assert.equal(errorInterruptDue({ consecutiveErrors: 0 }, false), false)
+  assert.equal(errorInterruptDue({ consecutiveErrors: 0 }, true), false)
+  assert.equal(errorInterruptDue(undefined, true), false)
+  assert.equal(errorInterruptDue(null, true), false)
+})
+
+test('errorInterruptDue: one alert per turn, but consecutive failed turns each alert', () => {
+  const first = { consecutiveErrors: 1, turnErrorAt: 5 }
+  assert.equal(errorInterruptDue(first, true, 10), true)
+  const alerted = { ...first, interruptedTurnAlertedTurn: 10, errorEpisodeAlertedAt: 9 }
+  assert.equal(errorInterruptDue(alerted, true, 10), false, 'the same turn does not alert twice')
+  assert.equal(errorInterruptDue(alerted, false, 10), false)
+  assert.equal(errorInterruptDue(alerted, true, 11), true,
+    'a second failed turn is new information and must alert again')
+  const rearmed = { consecutiveErrors: 1, turnErrorAt: 20, interruptedTurnAlertedTurn: 10 }
+  assert.equal(errorInterruptDue(rearmed, true, 12), true)
+})
+
+test('errorInterruptDue: a turn error with no counter still alerts', () => {
+  // `agent/error` marks turnErrorAt and seeds consecutiveErrors=1, but a record
+  // that only carries the marker must still be reported — losing the alert is
+  // worse than an extra one.
+  assert.equal(errorInterruptDue({ turnErrorAt: 7 }, true), true)
+})
+
+test('formatInterruptedTurnAlert carries the facts the user needs to act', () => {
+  const text = formatInterruptedTurnAlert({
+    sessionId: 'session-a1824596-52d1-4b26-8be8-d4f837d46098',
+    code: 'INTERNAL',
+    status: 500,
+    message: 'The server had an error while processing your request.',
+    requestId: 'req_abc123',
+    route: 'rubish/gpt-6.2-sol@high',
+    consecutiveErrors: 1,
+    turn: 7,
+    now: Date.UTC(2026, 11, 14, 6, 10, 0),
+  })
+  assert.match(text, /本轮因模型错误中断/)
+  assert.match(text, /session-a1824596-52d1-4b26-8be8-d4f837d46098/)
+  assert.match(text, /rubish\/gpt-6\.2-sol@high/)
+  assert.match(text, /INTERNAL \(HTTP 500\)/)
+  assert.match(text, /req_abc123/)
+  assert.match(text, /turn 7/)
+  assert.match(text, /本轮失败：1 次/)
+  assert.match(text, /建议：/, 'carries actionable advice')
+  assert.doesNotMatch(text, /NaN|undefined/)
+})
+
+test('formatInterruptedTurnAlert omits absent fields instead of printing undefined', () => {
+  const text = formatInterruptedTurnAlert({
+    sessionId: 's', message: 'boom', consecutiveErrors: 1, now: 0,
+  })
+  assert.doesNotMatch(text, /undefined|NaN/)
+  assert.doesNotMatch(text, /HTTP/)
+  assert.doesNotMatch(text, /requestId/)
+  assert.match(text, /UNKNOWN/)
+})
+
+test('formatInterruptedTurnAlert reports PI_AI_ERROR with its message-specific advice', () => {
+  const text = formatInterruptedTurnAlert({
+    sessionId: 'session-1bbea007-7e73-4340-985b-7d38d440f403',
+    code: 'PI_AI_ERROR',
+    message: 'Upstream response stream was interrupted',
+    route: 'qwen-token-plan-cn/deepseek-v4.1-flash@high',
+    consecutiveErrors: 1,
+    turn: 3,
+    now: Date.UTC(2026, 11, 14, 8, 7, 38),
+  })
+  assert.match(text, /本轮因模型错误中断/)
+  assert.match(text, /错误：PI_AI_ERROR — Upstream response stream was interrupted/)
+  assert.match(text, /中断回合：turn 3/)
+  assert.match(text, /本轮失败：1 次/)
+  assert.match(text, /建议：上游流中断/)
+  assert.doesNotMatch(text, /undefined|NaN/)
 })

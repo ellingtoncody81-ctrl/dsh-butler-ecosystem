@@ -6,6 +6,12 @@ import assert from 'node:assert/strict'
 import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, credentialState,
+  formatInterruptedTurnAlert, modelErrorFromEvent, SESSION_FILES, sessionShortId,
+  sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary } from './logic.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -39,7 +45,8 @@ test('the profile-facing entry no longer exposes butler_register', () => {
     'registration moved to the user-only /butler command')
   for (const tool of ['butler_report', 'butler_send', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
-    'butler_delete_workspace', 'butler_answer_question', 'butler_compact']) {
+    'butler_delete_workspace', 'butler_answer_question', 'butler_compact',
+    'butler_repair_tools', 'butler_tool_diagnose', 'butler_goal', 'butler_session_files']) {
     assert.match(index, new RegExp(`name: '${tool}'`), `tool ${tool} present`)
   }
 })
@@ -48,13 +55,27 @@ test('guard covers every butler tool and the registration path', () => {
   const index = read('index.js')
   const guardStart = index.indexOf('ctx.tools.guard')
   assert.ok(guardStart > 0, 'guard present')
-  const guard = index.slice(guardStart, guardStart + 900)
+  const guard = index.slice(guardStart, guardStart + 1600)
   for (const tool of ['butler_send', 'butler_report', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
-    'butler_delete_workspace', 'butler_answer_question', 'butler_compact']) {
+    'butler_delete_workspace', 'butler_answer_question', 'butler_compact',
+    'butler_repair_tools', 'butler_tool_diagnose', 'butler_goal', 'butler_session_files']) {
     assert.match(guard, new RegExp(tool), `guard names ${tool}`)
   }
   assert.match(index, /name: 'butler',[\s\S]*?domain\.global\.set\(/, '/butler command registers directly')
+})
+
+test('plugin_manager mutations are blocked for agents after the reload-hang incident', () => {
+  const index = read('index.js')
+  const guardStart = index.indexOf('ctx.tools.guard(')
+  const guard = index.slice(guardStart, guardStart + 1000)
+  assert.match(guard, /exec\.name === 'plugin_manager' && exec\.agent/)
+  assert.match(guard, /pluginManagerGuardReason\(exec\.arguments\?\.action\)/)
+  assert.match(index, /pluginManagerGuardReason \} from '\.\/logic\.js'/)
+  const logic = read('logic.js')
+  assert.match(logic, /export function pluginManagerGuardReason\(action\)/)
+  assert.match(logic, /插件重载只能靠用户重启 DSH/)
+  assert.match(logic, /不要调 `plugin_manager`/)
 })
 
 test('logic.js stays dependency-free and the entry imports it', () => {
@@ -92,7 +113,7 @@ test('the completion watch is armed before steer, not after', () => {
   const index = read('index.js')
   const passStart = index.indexOf('const deliverPassOnce')
   assert.ok(passStart > 0, 'delivery pass present')
-  const pass = index.slice(passStart, passStart + 4000)
+  const pass = index.slice(passStart, passStart + 8000)
   const watchIdx = pass.indexOf('await armWatch(message)')
   const steerIdx = pass.indexOf('target.steer(')
   assert.ok(watchIdx > 0, 'watch is armed in the pass')
@@ -171,9 +192,11 @@ test('a cold target is resumed so a brief can be delivered without manual openin
   const index = read('index.js')
   const passStart = index.indexOf('const deliverPassOnce')
   assert.ok(passStart > 0, 'delivery pass present')
-  const pass = index.slice(passStart, passStart + 3000)
-  assert.match(pass, /ctx\.agents\.resume\(\{ resumeSessionId: message\.targetSessionId \}\)/,
+  const pass = index.slice(passStart, index.indexOf('const label = message.kind', passStart))
+  assert.match(pass, /ctx\.agents\.resume\(\{\s*resumeSessionId: message\.targetSessionId,/,
     'the pass resumes a cold target')
+  assert.match(pass, /setup: async \(agentCtx, agent\) => \{\s*if \(presets\) await presets\.mount\(/,
+    'the preset is mounted during resume setup, before publication')
   assert.doesNotMatch(pass, /releaseWarmLater\(/,
     'the resumed session is NOT released after a timer: it stays live in the sidebar')
   assert.doesNotMatch(index, /const WARM_HOLD_MS/,
@@ -188,7 +211,8 @@ test('the role forbids verifying results through the turn outline preview', () =
   const index = read('index.js')
   assert.match(index, /never treat a turn outline \/ response preview as a complete answer/,
     'role text must warn against turnOutline verification')
-  assert.match(index, /\.butler\/evidence\//, 'role text points at the evidence directory')
+  assert.match(index, /\.butler\/sessions\/<session-id first 8>\/handover\.md/,
+    'role text points at the per-session handover file')
 })
 
 // Reported defect: a created session that is never attached to a workspace is
@@ -233,7 +257,7 @@ test('butler_answer_question uses the official userQuestions service', () => {
   const index = read('index.js')
   const start = index.indexOf("name: 'butler_answer_question'")
   assert.ok(start > 0, 'answer tool present')
-  const body = index.slice(start, start + 11000)
+  const body = index.slice(start, index.indexOf("name: 'butler_compact'", start))
   assert.match(body, /ctx\.get\('userQuestions'\)/, 'uses the official service')
   assert.match(body, /state\.questions !== undefined \? state\.questions : state/, 'unwraps the nested questions state')
   assert.match(body, /item\.state !== 'continued'/, 'only continued projection entries are answerable')
@@ -251,7 +275,7 @@ test('butler_compact uses the official compaction service and reports token delt
   const index = read('index.js')
   const start = index.indexOf("name: 'butler_compact'")
   assert.ok(start > 0, 'compact tool present')
-  const body = index.slice(start, start + 9000)
+  const body = index.slice(start, start + 12000)
   assert.match(body, /ctx\.get\('compaction'\)/, 'resolves the official ctx.compaction service')
   assert.match(body, /compaction\.compactNow\(agent, exec\.signal\)/, 'calls the official manual compaction entry')
   assert.doesNotMatch(body, /session\.events\.(push|splice)|surfaceOp: 'replace'/, 'never rewrites the log by hand')
@@ -266,8 +290,871 @@ test('butler_compact uses the official compaction service and reports token delt
   assert.match(body, /requires an idle agent|active compaction/, 'a busy agent is refused with a clear reason')
 })
 
-// The compaction refusal policy is plain logic; the guard sections below only
-// prove the wiring.
+// A degraded tool set is diagnosed through the registry's own public reader and
+// repaired only through the paths the API actually offers (see
+// .butler/evidence/tool-recovery.md §2).
+test('butler_tool_diagnose reads preset diagnostics from the registry, not from guesses', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_tool_diagnose'")
+  assert.ok(start > 0, 'diagnose tool present')
+  const body = index.slice(start, start + 6000)
+  assert.match(body, /ctx\.get\('agentPresets'\)/, 'resolves the preset registry service')
+  assert.match(body, /presets\.list\(\)/, 'list() is the public reader that runs diagnostic()')
+  assert.match(body, /presets\.presetForSession\(/, 'names the preset each session is bound to')
+  assert.match(body, /ctx\.tools\.definitions\(agent\)/, 'reads each live agent tool set')
+  assert.match(body, /toolSetHealth\(names\)/, 'reuses the shared core-tool detector')
+  assert.match(body, /broken/, 'surfaces the "waiting for <services>" diagnostic text')
+})
+
+test('butler_repair_tools refuses what the API cannot do and never fakes a repair', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_repair_tools'")
+  assert.ok(start > 0, 'repair tool present')
+  const body = index.slice(start, start + 7000)
+  // The only programmatic path is resume; select() and recompose() cannot work.
+  assert.match(body, /ctx\.agents\.resume\(/, 'resumes from the persisted log to re-run mountPreset')
+  assert.match(body, /toolRepairRefusal\(/, 'refusals come from the pure decision function')
+  // ctx.agents exposes no dispose handle: a live agent must be released first.
+  assert.match(body, /ctx\.agents\.get\(targetSessionId\)/, 'checks liveness before deciding')
+  assert.match(body, /LIVE agent/, 'refuses a live foreign agent instead of forcing a dispose')
+  assert.doesNotMatch(body, /agents\.list\(\)\.find/, 'does not invent a handle lookup that does not exist')
+})
+
+// Regression: `Session` has no `events` property (only snapshotEvents/ownEvents/
+// eventAt, with `log` private), so `session.events || []` silently scanned
+// nothing and every waiting card looked absent.
+test('butler_answer_question builds the official answer item shape', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_answer_question'")
+  const body = index.slice(start, index.indexOf("name: 'butler_compact'", start))
+  // AskUserQuestionAnswerItem = { id, selected: string[], custom? }
+  // (dsh-user-questions/src/types.ts:73-86). A `value` field is not part of the
+  // contract and leaves `selected` absent, so the card never settled even though
+  // the reply was delivered (cd76755e seq=62).
+  assert.match(body, /selected: \[chosen\]/, 'a listed option becomes selected')
+  assert.match(body, /custom: chosen/, 'free text becomes custom')
+  assert.doesNotMatch(body, /value: parts\[index\]/, 'never emits the non-existent value field')
+  // Answered cards must be excluded. A queued reply reaches the log as a
+  // `user/message` whose source names the call, so the scan subtracts on that
+  // source kind rather than on the inbox-splice event name.
+  assert.match(body, /'user-question-reply'/, 'honours the inbox reply path')
+  assert.match(body, /data\.source\.callId/, 'subtracts replies not yet admitted as user/message')
+})
+
+test('butler_answer_question reads the session log through snapshotEvents()', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_answer_question'")
+  assert.ok(start > 0, 'answer tool present')
+  const body = index.slice(start, start + 12000)
+  assert.match(body, /snapshotEvents\(\)/, 'uses the public event reader')
+  // Guard the actual iteration, not the explanatory comment above it.
+  assert.doesNotMatch(body, /for \(const event of agent\.session\.events/,
+    'never iterates the non-existent events property')
+  // The current tool set admits the legacy blocking schema, whose calls the
+  // projection never tracks (projection.ts:248), so the log scan is load-bearing.
+  assert.match(body, /ask_user_question/, 'scans ask_user_question tool/call events')
+  assert.match(body, /toolCallId/, 'matches results by toolCallId')
+})
+
+test('butler_answer_question never substitutes inbox steering for the official answerer', () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_answer_question'")
+  const body = index.slice(start, index.indexOf("name: 'butler_compact'", start))
+  assert.match(body, /service\.answer\(agent, target\.callId, \{ answers \}\) !== true/,
+    'refuses if the official continued-question API does not accept the answer')
+  assert.match(body, /no reply was queued/, 'explains the unsupported blocking case')
+  assert.match(body, /answered: false, queued: true/, 'queue acceptance is not card settlement')
+  assert.doesNotMatch(body, /answer_to_pending_question|agent\.steer\(/, 'does not inject a fallback reply')
+})
+
+// Exercise the actual registered listener with a host stub, without modifying a profile.
+function questionHooks({ rules = [], defer, timeoutMs = 90000 } = {}) {
+  const index = read('index.js')
+  const block = index.slice(index.indexOf('  const questionWaiters ='), index.indexOf('  const scanAllLiveQuestions ='))
+  const alertSource = index.slice(index.indexOf('  const questionAlertText ='), index.indexOf('  const isPendingQuestionResult ='))
+  const hooks = new Map()
+  const agent = { session: { id: 'target', snapshotEvents: () => [] } }
+  const actor = { session: { id: 'butler' } }
+  let actorId = 'butler'
+  let dispose
+  let afterPut
+  const audit = new Map()
+  const alerts = []
+  const ctx = {
+    agents: { get: id => id === 'butler' ? actor : id === 'target' ? agent : undefined },
+    get: () => undefined,
+    logger: { warn() {} },
+    effect: setup => { dispose = setup() },
+    on: (name, listener, options) => {
+      hooks.set(name, { listener, options })
+      return () => hooks.delete(name)
+    },
+  }
+  const toolStart = index.indexOf("name: 'butler_answer_question'")
+  const executeSource = index.slice(index.indexOf('async execute(args, exec)', toolStart), index.indexOf('const offCompact', toolStart))
+    .replace(/\s*\}\)\)\s*$/, '')
+  const { questionWaiters: waiters, execute } = runInNewContext(`${block}\n${alertSource}\n;({ questionWaiters, ${executeSource} })`, {
+    ctx, AsyncLocalStorage, createQuestionWaiter, authorizedQuestionAnswer, butlerQuestionAnswer, randomUUID,
+    domain: {
+      table: () => ({
+        async put(id, row) { audit.set(id, row); await afterPut?.() },
+        async update(id, update) { audit.set(id, update(audit.get(id))) },
+      }),
+      global: { get: () => ({ butlerSessionId: actorId }) },
+    },
+    questionKey: (sessionId, callId) => `${sessionId}::${callId}`,
+    queueToButler: async (fromSessionId, text, dedupeKey) => { alerts.push({ fromSessionId, text, dedupeKey }) },
+    config: { questionAnswerRules: rules, questionDeferToButler: defer, questionAnswerTimeoutMs: timeoutMs },
+  })
+  return { hooks, waiters, agent, actor, execute, audit, alerts, dispose: () => dispose?.(),
+    afterAuditWrite: fn => { afterPut = fn }, changeActor: id => { actorId = id } }
+}
+
+test('question waterfall registration honors the defer switch and keeps the config defaults', () => {
+  const index = read('index.js')
+  const configBlock = index.slice(index.indexOf('export const Config ='), index.indexOf('const MAX_BRIEF'))
+  assert.match(configBlock, /questionDeferToButler: z\.boolean\(\)\.default\(true\)/,
+    'dynamic delegation is enabled by default under the owner override')
+  assert.equal(questionHooks({ rules: [], defer: false }).hooks.size, 0,
+    'defer:false with no rules registers no interception')
+  assert.ok(questionHooks({ rules: [], defer: true }).hooks.size > 0,
+    'defer:true registers without preconfigured rules')
+})
+
+test('ordinary question waterfall uses the live tool call ID and delegates on unload', async () => {
+  const questions = [{ id: 'test', question: 'Choose a color', options: [{ label: 'Blue' }] }]
+  const rules = [{ sessionId: 'target', questionId: 'test', question: questions[0].question, answer: 'Blue' }]
+  const { agent, hooks, waiters, dispose, alerts } = questionHooks({ rules })
+  const execute = hooks.get('tools/execute').listener
+  const { options, listener: request } = hooks.get('user-questions/request')
+  assert.equal(options.global, true)
+  assert.equal(options.prepend, true)
+  const payload = { agent, questions, signal: new AbortController().signal }
+  let delegated = 0
+  const next = () => ++delegated
+  assert.equal(await request(payload, next), 1, 'no trusted tool origin delegates')
+  assert.equal(await execute({ name: 'ask_user_question', callId: 'x', agent }, () => request({ ...payload, wait: { callId: 'wrong' } }, next)), 2)
+  const run = id => execute({ name: 'ask_user_question', callId: id, agent }, () => request(payload, next))
+  try {
+    const first = run('first')
+    const second = run('second')
+    const reply = { answers: [{ id: 'test', selected: ['Blue'] }] }
+    assert.equal(waiters.size, 2)
+    assert.equal(waiters.get('target::first').answer(reply), true)
+    assert.equal(await first, reply)
+    assert.equal(delegated, 2, 'successful claim does not call the UI listener')
+    assert.equal(alerts.length, 0, 'a configured rule hits the fast path without waiting for an alert')
+    dispose()
+    assert.equal(await second, 3)
+    assert.equal(waiters.size, 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('owner-rule answer is audited and cannot win after losing authority during the write', async () => {
+  const questions = [{ id: 'test', question: 'Choose a color', options: [{ label: 'Blue' }, { label: 'Red' }] }]
+  const h = questionHooks({ rules: [{ sessionId: 'target', questionId: 'test', question: questions[0].question, answer: 'Blue' }] })
+  const run = callId => h.hooks.get('tools/execute').listener({ name: 'ask_user_question', callId, agent: h.agent },
+    () => h.hooks.get('user-questions/request').listener({ agent: h.agent, questions, signal: new AbortController().signal }, () => 'UI'))
+  const exec = { agent: h.actor, callId: 'actor-call', signal: new AbortController().signal }
+  const args = { targetSessionId: 'target', callId: 'first', answer: 'Blue' }
+  try {
+    const first = run('first')
+    await assert.rejects(h.execute({ ...args, answer: 'Red' }, exec), /configured option/)
+    assert.equal(h.audit.size, 0)
+    assert.equal((await h.execute(args, exec)).answered, true)
+    assert.equal((await first).answers[0].selected[0], 'Blue')
+    const [record] = h.audit.values()
+    assert.equal(record.actorSessionId, 'butler')
+    assert.equal(record.actorCallId, 'actor-call')
+    assert.equal(record.callId, 'first')
+    assert.equal(record.outcome, 'waterfall-resolved')
+    assert.equal(record.answer, 'Blue')
+    const second = run('second')
+    h.afterAuditWrite(() => h.changeActor('new-butler'))
+    await assert.rejects(h.execute({ ...args, callId: 'second' }, exec), /no answer was submitted/)
+    assert.equal([...h.audit.values()][1].outcome, 'not-resolved')
+    h.dispose()
+    assert.equal(await second, 'UI')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('unmatched ordinary questions defer to butler, alert full shape, and accept dynamic answers', async () => {
+  const questions = [{ id: 'style', header: 'Style', question: 'Pick a style', detail: 'No approval intent',
+    options: [{ label: 'Terse', description: 'fewer words' }, { label: 'Verbose', description: 'more words' }],
+    multiSelect: true }]
+  const h = questionHooks({ rules: [], defer: true })
+  const run = callId => h.hooks.get('tools/execute').listener({ name: 'ask_user_question', callId, agent: h.agent },
+    () => h.hooks.get('user-questions/request').listener({ agent: h.agent, questions, signal: new AbortController().signal }, () => 'UI'))
+  const exec = { agent: h.actor, callId: 'actor-call', signal: new AbortController().signal }
+  try {
+    const first = run('dynamic-1')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(h.waiters.size, 1)
+    assert.equal(h.alerts.length, 1)
+    assert.match(h.alerts[0].text, /dynamic-1/, 'alert names the exact callId')
+    assert.match(h.alerts[0].text, /Style/, 'alert names the header')
+    assert.match(h.alerts[0].text, /Pick a style/, 'alert carries the question text')
+    assert.match(h.alerts[0].text, /id: style/, 'alert carries the question id')
+    assert.match(h.alerts[0].text, /detail: No approval/, 'alert carries detail')
+    assert.match(h.alerts[0].text, /Terse — fewer words/, 'alert carries option descriptions')
+    assert.match(h.alerts[0].text, /multiSelect: true/, 'alert carries multiSelect')
+    assert.match(h.alerts[0].text, /butler_answer_question/, 'alert tells the butler how to answer')
+    const result = await h.execute({ targetSessionId: 'target', callId: 'dynamic-1', answer: 'Terse' }, exec)
+    assert.equal(result.answered, true)
+    assert.equal(result.via, 'waterfall')
+    assert.deepEqual(await first, { answers: [{ id: 'style', selected: ['Terse'] }] })
+    const [record] = h.audit.values()
+    assert.equal(record.outcome, 'waterfall-resolved')
+    assert.equal(record.answer, 'Terse')
+    assert.equal(record.actorSessionId, 'butler')
+    assert.equal(record.actorCallId, 'actor-call')
+
+    const second = run('dynamic-2')
+    await new Promise(resolve => setImmediate(resolve))
+    const custom = await h.execute({ targetSessionId: 'target', callId: 'dynamic-2', answer: 'Use fewer words' }, exec)
+    assert.equal(custom.answered, true)
+    assert.deepEqual(await second, { answers: [{ id: 'style', selected: [], custom: 'Use fewer words' }] })
+  } finally {
+    h.dispose()
+  }
+})
+
+test('approval intents never defer, and an unanswered deferral times out back to the UI', async () => {
+  const approval = [{ id: 'approve', question: 'Run shell?', intent: { kind: 'approval', approve: 'Allow', reject: 'Deny' },
+    options: [{ label: 'Allow' }, { label: 'Deny' }] }]
+  let delegated = 0
+  const next = () => ++delegated
+  const blocked = questionHooks({ rules: [], defer: true })
+  try {
+    const value = await blocked.hooks.get('tools/execute').listener(
+      { name: 'ask_user_question', callId: 'approval-1', agent: blocked.agent },
+      () => blocked.hooks.get('user-questions/request').listener(
+        { agent: blocked.agent, questions: approval, signal: new AbortController().signal }, next))
+    assert.equal(value, 1)
+    assert.equal(blocked.waiters.size, 0)
+    assert.equal(blocked.alerts.length, 0, 'approval cards stay in the UI flow')
+    await assert.rejects(blocked.execute({ targetSessionId: 'target', callId: 'approval-1', answer: 'Allow' },
+      { agent: blocked.actor, callId: 'c', signal: new AbortController().signal }), /no pending question/)
+  } finally {
+    blocked.dispose()
+  }
+
+  const h = questionHooks({ rules: [], defer: true, timeoutMs: 20 })
+  try {
+    const value = await h.hooks.get('tools/execute').listener(
+      { name: 'ask_user_question', callId: 'timeout-1', agent: h.agent },
+      () => h.hooks.get('user-questions/request').listener(
+        { agent: h.agent, questions: approval, signal: new AbortController().signal }, next))
+    // The approval request is never deferred even with no rules.
+    assert.equal(value, 2)
+    const ordinary = [{ id: 'pick', question: 'Pick one', options: [{ label: 'A' }] }]
+    const answer = await h.hooks.get('tools/execute').listener(
+      { name: 'ask_user_question', callId: 'timeout-2', agent: h.agent },
+      () => h.hooks.get('user-questions/request').listener(
+        { agent: h.agent, questions: ordinary, signal: new AbortController().signal }, next))
+    assert.equal(answer, 3)
+    assert.equal(h.waiters.size, 0)
+    const delegation = [...h.audit.values()].find(row => row.callId === 'timeout-2')
+    assert.equal(delegation.outcome, 'delegated-timeout')
+    assert.equal(delegation.actorSessionId, undefined)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('butler_set_model checks credentials before selecting and butler_models marks missing routes', () => {
+  const index = read('index.js')
+  const modelsStart = index.indexOf("name: 'butler_models'")
+  const modelsEnd = index.indexOf("name: 'butler_set_model'", modelsStart)
+  const models = index.slice(modelsStart, modelsEnd)
+  assert.match(models, /providerCredentialStatus\(/, 'models reads live credential availability')
+  assert.match(models, /\[no credential/, 'models marks a provider without credentials')
+  assert.match(models, /Available provider routes:/, 'models lists route availability')
+  const setStart = modelsEnd
+  const setEnd = index.indexOf("name: 'butler_set_team'", setStart)
+  const set = index.slice(setStart, setEnd)
+  assert.match(set, /const availability = await providerCredentialStatus\(provider\)/)
+  assert.match(set, /switching would leave the session unable to run/)
+  assert.ok(set.indexOf('providerCredentialStatus(provider)') < set.indexOf('target.model.select('),
+    'credentials are checked BEFORE the model selection is committed')
+  assert.match(set, /availability\.status === 'missing'/)
+  assert.match(index, /await credentials\.describe\(ref\)\)\.configured/,
+    'the credential probe asks only whether a reference is configured')
+  assert.doesNotMatch(index, /credentials\.resolve\(|credentials\.set\(|credentials\.unset\(/,
+    'butler never reads secret values or changes credentials')
+  assert.match(index, /credentialFailure\(entry\.lastErrorCode, entry\.lastErrorStatus\)/,
+    'butler_report classifies credential errors in health flags')
+  assert.match(index, /\[credential issue\]/, 'health flags show the credential label')
+})
+
+test('providerCredentialStatus probes presence only and resolves missing, native and OAuth routes', async () => {
+  const index = read('index.js')
+  const block = index.slice(index.indexOf('  const providerCredentialStatus ='),
+    index.indexOf('  /** Human-readable marker'))
+  const namespaces = [
+    { ns: 'llm-pi-ai', value: { providers: {
+      'qwen-token-plan-cn': { apiKeyEnv: 'QWEN_TOKEN_PLAN_CN_API_KEY' },
+    } } },
+    { ns: 'llm-deepseek-api-key', value: { apiKeyEnv: 'DEEPSEEK_API_KEY' } },
+  ]
+  const configurable = [
+    { provider: 'qwen-token-plan-cn', displayName: 'Qwen', settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'qwen-token-plan-cn'] },
+    { provider: 'deepseek-official', displayName: 'DeepSeek', settingsNs: 'llm-deepseek-api-key', settingsPath: [] },
+    { provider: 'deepseek-account', displayName: 'DeepSeek Account', settingsNs: 'llm-deepseek-account', settingsPath: [] },
+  ]
+  let configured = new Set(['QWEN_TOKEN_PLAN_CN_API_KEY'])
+  const oauth = new Set()
+  const checks = []
+  const ctx = {
+    logger: { warn() {} },
+    get: service => service === 'llm' ? {
+      listConfigurableProviders: () => configurable,
+    } : service === 'settings' ? {
+      describe: () => namespaces,
+    } : service === 'credentials' ? {
+      describe: async ref => {
+        checks.push(ref)
+        return { configured: configured.has(ref) }
+      },
+      describeRecord: async key => {
+        checks.push(key)
+        return { configured: oauth.has(key) }
+      },
+      resolve: async () => { throw new Error('credential value must never be read here') },
+      set: async () => { throw new Error('butler must never write credentials') },
+      unset: async () => { throw new Error('butler must never write credentials') },
+    } : undefined,
+  }
+  const { providerCredentialStatus } = runInNewContext(`${block}\n;({ providerCredentialStatus })`, {
+    ctx, credentialState,
+  })
+  assert.equal((await providerCredentialStatus('qwen-token-plan-cn')).status, 'ok')
+  assert.deepEqual(checks, ['QWEN_TOKEN_PLAN_CN_API_KEY'], 'configured API-key ref is ok; only presence is queried')
+  const missing = await providerCredentialStatus('deepseek-official')
+  assert.deepEqual(missing, { status: 'missing', refs: ['DEEPSEEK_API_KEY'], oauth: false })
+  configured = new Set([...configured, 'DEEPSEEK_API_KEY'])
+  assert.equal((await providerCredentialStatus('deepseek-official')).status, 'ok',
+    'after the key is configured the route is usable again')
+  const accountMissing = await providerCredentialStatus('deepseek-account')
+  assert.equal(accountMissing.status, 'missing')
+  assert.equal(accountMissing.oauth, true)
+  oauth.add('deepseek-account-platform/default')
+  assert.equal((await providerCredentialStatus('deepseek-account')).status, 'ok',
+    'a signed-in account credential satisfies the OAuth route')
+  assert.deepEqual(checks.filter(ref => ref.includes('deepseek-account-platform')),
+    ['deepseek-account-platform/default', 'deepseek-account-platform/default'])
+})
+
+// Exercise the real inspectModelErrorEvent source with a host stub. The events
+// below are the exact shapes from session-1bbea007 seq 1052 and seq 1054.
+function modelErrorHarness() {
+  const index = read('index.js')
+  const block = index.slice(index.indexOf('  const inspectModelErrorEvent ='),
+    index.indexOf('  // Health sentinel: observe only;'))
+  const health = new Map()
+  const alerts = []
+  const session = { id: 'session-1bbea007-7e73-4340-985b-7d38d440f403' }
+  const agent = { options: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } }
+  const ctx = {
+    agents: { get: id => id === session.id ? agent : undefined },
+    logger: { warn() {} },
+  }
+  const healthOf = issueId => {
+    if (!health.has(issueId)) {
+      health.set(issueId, {
+        sessionId: issueId, consecutiveErrors: 0, lastError: '', lastErrorAt: 0, lastSeen: 0,
+        stallAlerted: false, lastRoute: 'qwen-token-plan-cn/deepseek-v4.1-flash@high',
+      })
+    }
+    return health.get(issueId)
+  }
+  const { inspectModelErrorEvent } = runInNewContext(
+    `${block}\n;({ inspectModelErrorEvent })`, {
+      ctx, healthOf, persistHealth: () => {},
+      queueToButler: (sessionId, text) => { alerts.push({ sessionId, text }) },
+      formatInterruptedTurnAlert, modelErrorFromEvent,
+      formatRoute: options => `${options.provider}/${options.model}@${options.reasoningEffort}`,
+      cwdOf: () => 'C:/workspace',
+    })
+  return { session, inspect: inspectModelErrorEvent, health, alerts }
+}
+
+test('log replay: the real seq 1052 attempt + seq 1054 turn/end PI_AI_ERROR produces an alert', () => {
+  const h = modelErrorHarness()
+  const id = h.session.id
+  const interruptedFailure = { message: 'Upstream response stream was interrupted', code: 'PI_AI_ERROR' }
+  const attemptEvent = {
+    type: 'assistant/attempt',
+    data: { turn: 3, step: 48, stream: [
+      { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'error', failure: interruptedFailure } } },
+    ] },
+  }
+  const turnEndEvent = {
+    type: 'turn/end',
+    data: { turn: 3, reason: { kind: 'error', error: interruptedFailure } },
+  }
+  h.inspect(h.session, attemptEvent)
+  assert.equal(h.alerts.length, 0, 'an attempt-level error is recorded but does not alert by itself')
+  assert.equal(h.health.get(id).turnFailureCount, 1)
+  assert.equal(h.health.get(id).lastErrorCode, 'PI_AI_ERROR')
+  assert.ok(h.health.get(id).attemptErrorAt > 0)
+
+  h.inspect(h.session, turnEndEvent)
+  assert.equal(h.alerts.length, 1, 'turn/end reason.kind=error must produce the missing alert')
+  const text = h.alerts[0].text
+  assert.equal(h.alerts[0].sessionId, id)
+  assert.match(text, /本轮因模型错误中断/)
+  assert.match(text, /路由：qwen-token-plan-cn\/deepseek-v4\.1-flash@high/)
+  assert.match(text, /错误：PI_AI_ERROR — Upstream response stream was interrupted/)
+  assert.match(text, /中断回合：turn 3/)
+  assert.match(text, /本轮失败：1 次/)
+  assert.match(text, /建议：上游流中断/)
+  assert.equal(h.health.get(id).interruptedTurnAlertedTurn, 3)
+  assert.ok(h.health.get(id).alertedAt > 0, 'the failed turn arms the existing recovery notice')
+
+  h.inspect(h.session, turnEndEvent)
+  assert.equal(h.alerts.length, 1, 'the same turn is reported only once (turn-stopping + turn/end)')
+  h.inspect(h.session, { ...turnEndEvent, data: { ...turnEndEvent.data, turn: 4 } })
+  assert.equal(h.alerts.length, 2, 'a second failed turn alerts again')
+  assert.match(h.alerts[1].text, /中断回合：turn 4/)
+})
+
+test('log replay: a bare turn/end error alerts without any attempt event and recovered attempts clear', () => {
+  const h = modelErrorHarness()
+  const id = h.session.id
+  h.inspect(h.session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error',
+    error: { message: 'The server had an error while processing your request', code: 'PI_AI_ERROR' } } } })
+  assert.equal(h.alerts.length, 1, 'turn/end alone is enough to alert')
+  assert.match(h.alerts[0].text, /服务端 500/)
+  h.inspect(h.session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  assert.equal(h.alerts.length, 1, 'a non-error turn/end never alerts')
+
+  h.inspect(h.session, { type: 'assistant/attempt', data: { turn: 5, step: 1, stream: [
+    { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'error',
+      failure: { message: 'Upstream response stream was interrupted', code: 'PI_AI_ERROR' } } } },
+  ] } })
+  assert.ok(h.health.get(id).turnErrorAt > 0)
+  h.inspect(h.session, { type: 'assistant/message', data: { turn: 5 } })
+  assert.equal(h.health.get(id).turnErrorAt, undefined, 'a successful retry clears the in-turn error marker')
+  assert.equal(h.health.get(id).attemptErrorAt, undefined)
+})
+
+test('model-error monitoring is wired to session/event and the existing turn-stopping alert', () => {
+  const index = read('index.js')
+  assert.match(index, /inspectQuestionEvent\(session, event\)\s*\n\s*inspectModelErrorEvent\(session, event\)/,
+    'session/event listener inspects model errors for every session')
+  assert.match(index, /const inspectModelErrorEvent = \(session, event\) => \{/)
+  assert.match(index, /const observed = cleanTurnEnd \? undefined : modelErrorFromEvent\(event\)/)
+  assert.match(index, /entry\.turnFailureCount = \(Number\(entry\.turnFailureCount\) \|\| 0\) \+ 1/,
+    'attempt errors count toward the current turn')
+  assert.match(index, /entry\.interruptedTurnAlertedTurn === turn/, 'turn/end dedupes per turn')
+  assert.match(index, /entry\.alertedAt = now/, 'a failed turn arms the recovery notice')
+  assert.match(index, /errorInterruptDue\(stoppingEntry, turnHadError, payload\.turn\)/,
+    'the existing turn-stopping guard dedupes by turn')
+  assert.match(index, /stoppingEntry\.interruptedTurnAlertedTurn = payload\.turn/)
+  assert.match(index, /stoppingEntry\.alertedAt = alertedAt/)
+  const logic = read('logic.js')
+  assert.match(logic, /export function modelErrorFromEvent\(event\)/)
+  assert.match(logic, /event\.type === 'turn\/end'/)
+  assert.match(logic, /const chunk = stream\[index\]\?\.chunk/)
+  assert.match(logic, /export function piAiErrorAdvice\(/)
+})
+
+test('butler registers butler:conventions on the global prompt layer for every agent', () => {
+  const index = read('index.js')
+  const start = index.indexOf('  // Global tool-use convention.')
+  const end = index.indexOf('  // Butler role section lifecycle')
+  assert.ok(start > 0 && end > start, 'global convention block present')
+  const block = index.slice(start, end)
+  assert.match(block, /ctx\.effect\(\(\) => ctx\.systemPrompt\.section\(\{/,
+    'registered via the unscoped plugin context, not an agent context')
+  assert.match(block, /name: TOOL_CONVENTIONS_SECTION\.name/)
+  assert.match(block, /order: TOOL_CONVENTIONS_SECTION\.order/)
+  assert.match(block, /text: TOOL_CONVENTIONS_SECTION\.text/)
+  assert.doesNotMatch(block, /agent\.ctx/, 'the convention is not limited to one agent')
+  assert.match(index, /TOOL_CONVENTIONS_SECTION,[\s\S]{0,250}from '\.\/logic\.js'/)
+  // The butler role stays per-agent and unchanged.
+  assert.match(index, /agent\.ctx\.systemPrompt\.section\(\{\s*name: 'butler:role',\s*order: 9300,/)
+  const logic = read('logic.js')
+  assert.match(logic, /name: 'butler:conventions'/)
+  assert.match(logic, /order: 9200/)
+  assert.match(logic, /只用于联网浏览/)
+  const zh = JSON.parse(read('locale/zh.json')).meta.description
+  const en = JSON.parse(read('locale/en.json')).meta.description
+  assert.match(zh, /全局工具使用约定/)
+  assert.match(en, /global tool-use convention/i)
+  assert.match(read('README.md'), /## 全局工具使用约定/)
+})
+
+// Exercise the real butler_goal tool source against a fake GoalService that
+// follows the installed dsh-goal contract (live agent only, exact CAS ref,
+// phase transitions, GoalError codes).
+function goalHarness() {
+  const index = read('index.js')
+  const start = index.indexOf('    const summarizeGoal = (goal) => (')
+  const end = index.indexOf('    return () => {', start)
+  const block = index.slice(start, end)
+  const audits = []
+  const agents = new Map()
+  const calls = []
+  const state = new Map()
+  let nextId = 0
+  const fail = (code, message) => {
+    const error = new Error(message)
+    error.code = code
+    return error
+  }
+  const goalOf = agent => state.get(agent)
+  const checkRef = (agent, ref) => {
+    const current = goalOf(agent)
+    if (!current) throw fail('GOAL_NOT_FOUND', 'no current goal')
+    if (current.id !== ref.id || current.revision !== ref.revision) {
+      throw fail('GOAL_STALE_REVISION', `stale goal ref "${ref.id}" revision ${ref.revision}`)
+    }
+    return current
+  }
+  const transition = (agent, ref, operation, allowed, phase, activation, blockedReason) => {
+    const current = checkRef(agent, ref)
+    if (!allowed.includes(current.phase)) {
+      throw fail('GOAL_INVALID_TRANSITION', `cannot ${operation} goal "${current.id}" from phase "${current.phase}"`)
+    }
+    const { blockedReason: _oldReason, ...rest } = current
+    const view = { ...rest, revision: current.revision + 1, phase, activation, updatedAt: current.updatedAt + 1,
+      ...(blockedReason === undefined ? {} : { blockedReason }) }
+    state.set(agent, view)
+    return view
+  }
+  const goals = {
+    get(agent) { calls.push(['get']); return goalOf(agent) },
+    create(agent, request) {
+      calls.push(['create', request])
+      const current = goalOf(agent)
+      if (current && current.phase !== 'complete') {
+        throw fail('GOAL_ALREADY_EXISTS', `goal "${current.id}" already exists with phase "${current.phase}"`)
+      }
+      if (typeof request?.objective !== 'string' || request.objective.trim().length === 0) {
+        throw fail('GOAL_INVALID_OBJECTIVE', 'goal objective must be a non-empty string')
+      }
+      const view = {
+        id: `goal-${++nextId}`, revision: 1, objective: request.objective.trim(), phase: 'active',
+        maxGoalRounds: request.maxGoalRounds ?? 256, roundsStarted: 0, createdAt: 1, updatedAt: 1, activation: 'armed',
+      }
+      state.set(agent, view)
+      return view
+    },
+    edit(agent, ref, request) {
+      calls.push(['edit', ref, request])
+      const current = checkRef(agent, ref)
+      if (request.objective === undefined && request.maxGoalRounds === undefined) {
+        throw fail('GOAL_INVALID_EDIT', 'goal edit requires objective and/or maxGoalRounds')
+      }
+      const view = { ...current, revision: current.revision + 1, updatedAt: current.updatedAt + 1,
+        ...(request.objective === undefined ? {} : { objective: request.objective.trim() }),
+        ...(request.maxGoalRounds === undefined ? {} : { maxGoalRounds: request.maxGoalRounds }) }
+      state.set(agent, view)
+      return view
+    },
+    pause(agent, ref) {
+      calls.push(['pause', ref])
+      return transition(agent, ref, 'pause', ['active'], 'paused', 'disarmed')
+    },
+    resume(agent, ref) {
+      calls.push(['resume', ref])
+      return transition(agent, ref, 'resume', ['active', 'paused', 'blocked'], 'active', 'armed')
+    },
+    complete(agent, ref) {
+      calls.push(['complete', ref])
+      return transition(agent, ref, 'complete', ['active', 'paused', 'blocked'], 'complete', 'disarmed')
+    },
+    block(agent, ref, reason) {
+      calls.push(['block', ref, reason])
+      if (typeof reason?.code !== 'string' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(reason.code)
+        || typeof reason?.message !== 'string' || reason.message.trim().length === 0) {
+        throw fail('GOAL_INVALID_BLOCK_REASON', 'goal block reason requires a lower-kebab-case code and a non-empty message')
+      }
+      return transition(agent, ref, 'block', ['active'], 'blocked', 'disarmed', { code: reason.code, message: reason.message.trim() })
+    },
+  }
+  const ctx = {
+    get: service => service === 'goals' ? goals : undefined,
+    agents: { get: id => agents.get(id) },
+    tools: { register: tool => tool },
+    logger: { warn() {} },
+  }
+  const goalAudit = { put: async (id, row) => { audits.push(row) } }
+  const { tool } = runInNewContext(`${block}\n;({ tool: offGoal })`, {
+    ctx, goalAudit, defineTool: tool => tool, randomUUID: () => `audit-${audits.length}`,
+  })
+  return { tool, audits, agents, calls, goals }
+}
+
+test('butler_goal create/get/edit/pause/resume/block/complete with audits', async () => {
+  const h = goalHarness()
+  const target = { session: { id: 'session-target' } }
+  h.agents.set('session-target', target)
+  const exec = { agent: { session: { id: 'session-butler' } } }
+  const run = args => h.tool.execute({ targetSessionId: 'session-target', ...args }, exec)
+
+  const empty = await run({ action: 'get' })
+  assert.equal(empty.sessionId, 'session-target')
+  assert.equal(empty.exists, false)
+  const created = await run({ action: 'create', objective: '测试目标', maxGoalRounds: 3 })
+  assert.equal(created.sessionId, 'session-target')
+  assert.equal(created.exists, true)
+  assert.equal(created.goal.phase, 'active')
+  assert.equal(created.goal.objective, '测试目标')
+  assert.equal(created.goal.maxGoalRounds, 3)
+  assert.equal(created.goal.revision, 1)
+  assert.equal(created.goal.activation, 'armed')
+  const goalId = created.goal.id
+
+  const read = await run({ action: 'get' })
+  assert.equal(read.exists, true)
+  assert.equal(read.goal.id, goalId)
+  assert.equal(read.goal.phase, 'active')
+
+  const paused = await run({ action: 'pause' })
+  assert.equal(paused.goal.phase, 'paused')
+  assert.equal(paused.goal.revision, 2)
+  assert.equal(paused.goal.activation, 'disarmed')
+  const resumed = await run({ action: 'resume' })
+  assert.equal(resumed.goal.phase, 'active')
+  assert.equal(resumed.goal.revision, 3)
+  assert.equal(resumed.goal.activation, 'armed')
+  const edited = await run({ action: 'edit', objective: '新目标', maxGoalRounds: 5 })
+  assert.equal(edited.goal.objective, '新目标')
+  assert.equal(edited.goal.maxGoalRounds, 5)
+  assert.equal(edited.goal.revision, 4)
+  const blocked = await run({ action: 'block' })
+  assert.equal(blocked.goal.phase, 'blocked')
+  assert.equal(blocked.goal.blockedReason.code, 'blocked-by-butler')
+  assert.equal(blocked.goal.blockedReason.message, 'Blocked by the registered butler')
+  const unblocked = await run({ action: 'resume' })
+  assert.equal(unblocked.goal.phase, 'active')
+  assert.equal(unblocked.goal.blockedReason, undefined)
+  const completed = await run({ action: 'complete' })
+  assert.equal(completed.goal.phase, 'complete')
+  assert.equal(completed.goal.activation, 'disarmed')
+
+  assert.deepEqual(h.audits.map(row => row.action),
+    ['create', 'pause', 'resume', 'edit', 'block', 'resume', 'complete'])
+  assert.equal(h.audits.every(row => row.targetSessionId === 'session-target'), true)
+  assert.equal(h.audits.every(row => row.actorSessionId === 'session-butler'), true)
+  assert.equal(h.audits.every(row => row.goalId === goalId), true)
+  assert.equal(h.audits[0].beforePhase, undefined)
+  assert.equal(h.audits[0].afterPhase, 'active')
+  assert.equal(h.audits[1].beforePhase, 'active')
+  assert.equal(h.audits[1].afterPhase, 'paused')
+  assert.equal(h.audits[1].beforeRevision, 1)
+  assert.equal(h.audits[1].afterRevision, 2)
+  assert.ok(h.audits.every(row => typeof row.at === 'number'))
+
+  // Caller-provided valid block reason is passed through unchanged.
+  const second = await run({ action: 'create', objective: '第二个目标' })
+  assert.equal(second.goal.phase, 'active')
+  assert.equal(second.goal.id === goalId, false)
+  const customBlocked = await run({ action: 'block',
+    blockedReason: { code: 'waiting-for-user', message: 'Need the owner key' } })
+  assert.equal(customBlocked.goal.blockedReason.code, 'waiting-for-user')
+  assert.equal(customBlocked.goal.blockedReason.message, 'Need the owner key')
+})
+
+test('butler_goal propagates GOAL_NOT_FOUND / GOAL_ALREADY_EXISTS and refuses cold targets', async () => {
+  const h = goalHarness()
+  const target = { session: { id: 'session-target' } }
+  h.agents.set('session-target', target)
+  const exec = { agent: { session: { id: 'session-butler' } } }
+  const run = (args, execArg = exec) => h.tool.execute({ targetSessionId: 'session-target', ...args }, execArg)
+
+  const expectCode = async (promise, code) => {
+    await assert.rejects(promise, error => {
+      assert.equal(error.code, code)
+      assert.match(error.message, new RegExp(code))
+      return true
+    })
+  }
+  await expectCode(run({ action: 'pause' }), 'GOAL_NOT_FOUND')
+  await run({ action: 'create', objective: 'X' })
+  await expectCode(run({ action: 'create', objective: 'Y' }), 'GOAL_ALREADY_EXISTS')
+  await expectCode(run({ action: 'block', blockedReason: { code: 'BAD_CODE', message: 'x' } }), 'GOAL_INVALID_BLOCK_REASON')
+  // edit with no fields reaches the official GOAL_INVALID_EDIT error.
+  await expectCode(run({ action: 'edit' }), 'GOAL_INVALID_EDIT')
+  assert.equal(h.audits.length, 1, 'failed mutations write no success audit')
+
+  // Cold target: clear error and butler_send hint; never auto-resume.
+  await assert.rejects(
+    h.tool.execute({ targetSessionId: 'session-cold', action: 'get' }, exec),
+    error => /not live/.test(error.message) && /butler_send/.test(error.message),
+  )
+  await assert.rejects(
+    h.tool.execute({ targetSessionId: 'session-cold', action: 'pause' }, exec),
+    error => /not live/.test(error.message) && /never resumes a cold session/.test(error.message),
+  )
+  assert.deepEqual(h.calls.filter(call => call[0] === 'get').length >= 2, true)
+})
+
+test('butler_goal is guard restricted to the registered butler and refuses missing goals cleanly', async () => {
+  const index = read('index.js')
+  const start = index.indexOf("name: 'butler_goal'")
+  assert.ok(start > 0, 'butler_goal tool present')
+  const body = index.slice(start, start + 9000)
+  assert.match(body, /Restricted to the registered butler session/)
+  assert.match(body, /butler_send/)
+  assert.match(body, /never auto-resumes a session/)
+  assert.match(body, /GOAL_ALREADY_EXISTS/)
+  assert.match(body, /blockedReason defaults to/)
+  assert.match(index, /exec\.name !== 'butler_goal'/)
+  assert.match(index, /offGoal\(\)/)
+})
+
+// Exercise the real session-file helpers + butler_session_files tool with an
+// in-memory fs (the tests never touch the workspace filesystem).
+function sessionFileHarness() {
+  const index = read('index.js')
+  const helperStart = index.indexOf('  const cwdOf = (session) => {')
+  const helperEnd = index.indexOf('  const providerCredentialStatus = async (provider) => {')
+  const helperBlock = index.slice(helperStart, helperEnd)
+  const toolStart = index.indexOf('    const offSessionFiles = ctx.tools.register(defineTool({')
+  const toolEnd = index.indexOf('    return () => {', toolStart)
+  const toolBlock = index.slice(toolStart, toolEnd)
+  const files = new Map()
+  const dirs = new Set()
+  const makeError = (code, message) => { const error = new Error(message); error.code = code; return error }
+  const readFile = async target => {
+    if (!files.has(target)) throw makeError('ENOENT', 'not found')
+    return files.get(target)
+  }
+  const writeFile = async (target, content, options) => {
+    const flag = typeof options === 'object' && options !== null ? options.flag : undefined
+    if (flag === 'wx' && files.has(target)) throw makeError('EEXIST', 'exists')
+    files.set(target, String(content))
+  }
+  const mkdir = async dir => { dirs.add(dir) }
+  const agent = { session: { id: 'session-abcdef12-1111-2222-3333-444455556666' } }
+  const agents = new Map([[agent.session.id, agent]])
+  const ctx = {
+    get: service => service === 'sessionTitle' ? { get: () => ({ title: '测试会话' }) } : undefined,
+    workingDirectory: { get: () => 'C:/fake-ws' },
+    agents: { get: id => agents.get(id) },
+    subagents: { rootOf: candidate => candidate },
+    tools: { register: candidate => candidate },
+    logger: { warn() {} },
+  }
+  const { tool, provisionSessionFiles, readSessionMarkdown, sessionFileLocation } = runInNewContext(
+    `${helperBlock}\n${toolBlock}\n;({ tool: offSessionFiles, provisionSessionFiles, readSessionMarkdown, sessionFileLocation })`,
+    {
+      ctx, defineTool: candidate => candidate, path, readFile, writeFile, mkdir,
+      SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
+    })
+  return { tool, provisionSessionFiles, readSessionMarkdown, sessionFileLocation, files, dirs, agent, agents,
+    exec: { agent: { session: { id: 'session-butler' } } } }
+}
+
+test('butler_session_files creates both skeletons, reads/writes/appends, and rejects traversal', async () => {
+  const h = sessionFileHarness()
+  const id = h.agent.session.id
+  const run = args => h.tool.execute({ targetSessionId: id, ...args }, h.exec)
+
+  const listed = await run({ action: 'list' })
+  assert.equal(listed.sid8, 'abcdef12')
+  assert.equal(listed.files.length, 2)
+  assert.equal(listed.files[0].file, 'handover')
+  assert.equal(listed.files[0].path, '.butler/sessions/abcdef12/handover.md')
+  assert.equal(listed.files[1].file, 'plan')
+  assert.equal(listed.files[1].path, '.butler/sessions/abcdef12/plan.md')
+  assert.equal(h.files.size, 2)
+
+  const handover = await run({ action: 'read', file: 'handover' })
+  assert.equal(handover.exists, true)
+  assert.match(handover.content, /^# 交接 — 测试会话/)
+  for (const heading of ['目标', '当前状态', '关键决策', '待办', '坑与失败尝试', '证据']) {
+    assert.match(handover.content, new RegExp(`^## ${heading}$`, 'm'), `handover heading ${heading}`)
+  }
+  const plan = await run({ action: 'read', file: 'plan' })
+  assert.equal(plan.exists, true)
+  assert.match(plan.content, /^# 计划 — 测试会话/)
+  assert.match(plan.content, /\| # \| 步骤 \| 状态 \| 备注 \|/)
+
+  const written = await run({ action: 'write', file: 'handover', content: '写入内容' })
+  assert.equal(written.exists, true)
+  assert.equal((await run({ action: 'read', file: 'handover' })).content, '写入内容\n')
+  const appended = await run({ action: 'append', file: 'handover', content: '追加内容' })
+  assert.ok(appended.chars > 0)
+  const after = await run({ action: 'read', file: 'handover' })
+  assert.match(after.content, /写入内容/)
+  assert.match(after.content, /追加内容/)
+  await run({ action: 'append', file: 'plan', content: '新增步骤' })
+  const planAfter = await run({ action: 'read', file: 'plan' })
+  assert.match(planAfter.content, /## 步骤/)
+  assert.match(planAfter.content, /新增步骤/)
+  // List is lazy-init + read-only for existing content.
+  await run({ action: 'list' })
+  assert.equal((await run({ action: 'read', file: 'handover' })).content, after.content)
+
+  // Path traversal ids/files are rejected.
+  await assert.rejects(
+    h.tool.execute({ targetSessionId: '../../etc/passwd', action: 'read', file: 'handover' }, h.exec),
+    /invalid targetSessionId/)
+  await assert.rejects(
+    h.tool.execute({ targetSessionId: 'session-../../etc/passwd', action: 'read', file: 'handover' }, h.exec),
+    /invalid targetSessionId/)
+  await assert.rejects(run({ action: 'read', file: '../../etc/passwd' }), /must be "handover" or "plan"/)
+  assert.throws(() => h.sessionFileLocation('C:/fake-ws', '../../etc/passwd', 'handover'),
+    /invalid targetSessionId/)
+  await assert.rejects(
+    h.tool.execute({ targetSessionId: 'session-12345678-dead', action: 'list' }, h.exec),
+    /not live/)
+})
+
+test('provisionSessionFiles creates both skeletons without overwriting existing files', async () => {
+  const h = sessionFileHarness()
+  const id = h.agent.session.id
+  await h.provisionSessionFiles(h.agent)
+  assert.equal(h.files.size, 2)
+  assert.match(await h.readSessionMarkdown('C:/fake-ws', id, 'handover'), /^# 交接 — 测试会话/)
+  const handoverPath = [...h.files.keys()].find(key => key.endsWith('handover.md'))
+  h.files.set(handoverPath, 'custom')
+  await h.provisionSessionFiles(h.agent)
+  assert.equal(await h.readSessionMarkdown('C:/fake-ws', id, 'handover'), 'custom',
+    'existing handover content is never overwritten by provisioning')
+})
+
+test('butler_report shows handover status, butler_send can attach handover, and sessions auto-provision', () => {
+  const index = read('index.js')
+  assert.match(index, /handoverStatusSummary\(/)
+  assert.match(index, /readSessionMarkdown\(workspace, agent\.session\.id, 'handover'\)/)
+  assert.match(index, /lines\.push\(`  handover: \$\{handoverSummary\}`\)/)
+  assert.match(index, /handoverSummary = '—'/)
+  const sendStart = index.indexOf("name: 'butler_send'")
+  const sendBody = index.slice(sendStart, index.indexOf("name: 'butler_models'", sendStart))
+  assert.match(sendBody, /attachHandover: \{/)
+  assert.match(sendBody, /readSessionMarkdown\(workspace, targetSessionId, 'handover'\)/)
+  assert.match(sendBody, /handover\.length > 4000/)
+  assert.match(sendBody, /handoverAttached/)
+  assert.match(index, /void provisionSessionFiles\(agent\)/)
+  assert.match(index, /const provisionSessionFiles = async \(agent\) => \{/)
+  assert.match(index, /exec\.name !== 'butler_session_files'/)
+  assert.match(index, /offSessionFiles\(\)/)
+})
+
+test('toolRepairRefusal guards self-repair, running sessions and healthy targets', async () => {
+  const { toolRepairRefusal } = await import('./logic.js')
+  const base = { sessionId: 's', ownSessionId: 'b', status: 'idle', hasPersistence: true, currentlyMissing: ['pwsh'] }
+  assert.equal(toolRepairRefusal(base), undefined)
+  assert.match(toolRepairRefusal({ ...base, sessionId: '' }), /non-empty string/)
+  assert.match(toolRepairRefusal({ ...base, ownSessionId: 's' }), /issuing this call/)
+  assert.match(toolRepairRefusal({ ...base, hasPersistence: false }), /persistence is not configured/)
+  assert.match(toolRepairRefusal({ ...base, currentlyMissing: [] }), /nothing to repair/)
+  const running = toolRepairRefusal({ ...base, status: 'running' })
+  assert.match(running, /RUNNING/)
+  assert.match(running, /force: true/, 'names the explicit override')
+  assert.equal(toolRepairRefusal({ ...base, status: 'running', force: true }), undefined)
+})
 test('compactRefusal guards running agents, self-compaction and missing routes', async () => {
   const { compactRefusal, compactTokenDelta } = await import('./logic.js')
   assert.equal(compactRefusal({ sessionId: 's1', ownSessionId: 'b', status: 'idle', hasRoute: true }), undefined)
