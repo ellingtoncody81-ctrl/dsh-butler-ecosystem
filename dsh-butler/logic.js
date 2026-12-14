@@ -43,6 +43,87 @@ export function pluginManagerGuardReason(action) {
     + 'Ask the user to use the Plugins page or restart DSH. Read-only list actions remain allowed.'
 }
 
+/** Human-friendly age for report rows: just now / 45m ago / 3h ago / 2d ago. */
+export function formatRelativeAge(timestamp, now = Date.now()) {
+  const time = Number(timestamp)
+  const current = Number(now)
+  if (!Number.isFinite(time) || time <= 0 || !Number.isFinite(current)) return '—'
+  const seconds = Math.max(0, Math.floor((current - time) / 1000))
+  if (seconds < 60) return 'just now'
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes}m ago`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours}h ago`
+  return `${Math.floor(hours / 24)}d ago`
+}
+
+/**
+ * Extract display text from a title value that may be a plain string or a
+ * SessionTitleSnapshot `{ title, ... }` (summary projections, title snapshots,
+ * projcache `rows.title.val`).
+ * @param value - candidate title value.
+ * @returns trimmed non-empty title, or undefined.
+ */
+export function sessionTitleText(value) {
+  if (typeof value === 'string') {
+    const text = value.trim()
+    return text.length > 0 ? text : undefined
+  }
+  if (value && typeof value === 'object' && typeof value.title === 'string') {
+    const text = value.title.trim()
+    return text.length > 0 ? text : undefined
+  }
+  return undefined
+}
+
+/**
+ * Extract the title from an official SessionSummary. The controller list does
+ * not expose a top-level `title` field; cold summaries carry it inside
+ * `projections.values.title` (cached) or, for live rows, the sequenced block.
+ * A top-level `title` is accepted too for forward compatibility.
+ */
+export function sessionTitleFromSummary(summary) {
+  return sessionTitleText(summary?.title)
+    ?? sessionTitleText(summary?.projections?.values?.title)
+}
+
+/** Compact workspace label: last path segment, truncated when still too long. */
+export function compactWorkspacePath(cwd, maxLength = 36) {
+  const value = String(cwd ?? '').trim()
+  if (value.length === 0) return '—'
+  const trimmed = value.replace(/[\\/]+$/, '')
+  const base = trimmed.split(/[\\/]/).pop() || trimmed
+  const limit = Number.isInteger(maxLength) && maxLength > 1 ? maxLength : 36
+  return base.length > limit ? `${base.slice(0, limit - 1)}…` : base
+}
+
+/**
+ * Prepare butler_report cold-session rows: drop archived entries, sort by last
+ * activity (newest first), and truncate with an omitted count.
+ * @param entries - `{ id, workspace?, title?, updatedAt?, archived? }`.
+ * @param options - `now` and max rows `limit` (default 20).
+ * @returns `{ total, rows, omitted }`.
+ */
+export function buildColdSessionRows(entries, { now = Date.now(), limit = 20 } = {}) {
+  const maxRows = Number.isInteger(limit) && limit > 0 ? limit : 20
+  const rows = (Array.isArray(entries) ? entries : [])
+    .filter(entry => entry && typeof entry.id === 'string' && entry.id.length > 0 && entry.archived !== true)
+    .map(entry => {
+      const title = String(entry.title ?? '').replace(/\s+/g, ' ').trim()
+      const updatedAt = Number.isFinite(Number(entry.updatedAt)) ? Number(entry.updatedAt) : 0
+      return {
+        id: entry.id,
+        shortId: sessionShortId(entry.id) ?? entry.id,
+        workspace: compactWorkspacePath(entry.workspace),
+        title: title.length > 0 ? title : '(untitled)',
+        updatedAt,
+        age: formatRelativeAge(updatedAt, now),
+      }
+    })
+    .sort((a, b) => (b.updatedAt - a.updatedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  return { total: rows.length, rows: rows.slice(0, maxRows), omitted: Math.max(0, rows.length - maxRows) }
+}
+
 /**
  * Resolve a full session id or a unique prefix (with or without the `session-`
  * prefix) against the known session catalogue. Returns structured failures so

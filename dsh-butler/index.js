@@ -15,6 +15,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
@@ -25,7 +26,8 @@ import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDel
   errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer,
   credentialFailure, credentialState, modelErrorFromEvent, TOOL_CONVENTIONS_SECTION,
   SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
-  pluginManagerGuardReason, resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf } from './logic.js'
+  pluginManagerGuardReason, resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
+  buildColdSessionRows, sessionTitleText, sessionTitleFromSummary } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -67,6 +69,7 @@ const MAX_BRIEF = 8000
 const REPORT_CHAR_BUDGET = 12000
 const MAX_PROJECTS_IN_REPORT = 20
 const MAX_SESSIONS_IN_REPORT = 30
+const MAX_COLD_SESSIONS_IN_REPORT = 20
 const MAX_ATTEMPTS = 3
 
 const outboxRecordSchema = zod.object({
@@ -640,6 +643,80 @@ export async function apply(ctx, config) {
     }
   }
 
+  // Official read-only cold-session data for butler_report. sessionQuery's
+  // logical corpus decides which persisted sessions have no live Agent;
+  // sessionController summaries (the sidebar's source) carry the title inside
+  // projections.values.title and the last activity time. Missing titles fall
+  // back to sessionQuery.readTitleSnapshots and finally the projection cache.
+  // No call here resumes or activates a Session.
+  const collectColdSessionEntries = async (signal) => {
+    const query = ctx.get('sessionQuery')
+    if (typeof query?.listSessions !== 'function') return []
+    const records = await query.listSessions(signal)
+    const liveIds = new Set(ctx.agents.list().map(agent => agent.session.id))
+    const archived = new Set(ctx.get('workspaceRegistry')?.archivedSessionIds ?? [])
+    const coldRecords = (records ?? []).filter(record => {
+      const header = record?.header
+      return header && typeof header.id === 'string' && header.id.length > 0
+        && !liveIds.has(header.id)
+        && header.origin !== 'subagent'
+    })
+    if (coldRecords.length === 0) return []
+    const summaries = new Map()
+    try {
+      const controller = ctx.get('sessionController')
+      if (typeof controller?.list === 'function') {
+        const value = await controller.list({}, signal)
+        for (const summary of value?.items ?? []) {
+          if (summary && typeof summary.sessionId === 'string') summaries.set(summary.sessionId, summary)
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn('butler: could not read session summaries for cold list: %o', error)
+    }
+    const titles = new Map()
+    for (const record of coldRecords) {
+      const title = sessionTitleFromSummary(summaries.get(record.header.id))
+      if (title) titles.set(record.header.id, title)
+    }
+    const missing = coldRecords.map(record => record.header.id).filter(id => !titles.has(id))
+    if (missing.length > 0 && typeof query.readTitleSnapshots === 'function') {
+      try {
+        const snapshots = await query.readTitleSnapshots(missing, signal)
+        for (const result of snapshots ?? []) {
+          if (result?.status !== 'fulfilled' || typeof result.sessionId !== 'string') continue
+          const title = sessionTitleText(result.value?.title)
+          if (title) titles.set(result.sessionId, title)
+        }
+      } catch (error) {
+        ctx.logger.warn('butler: could not read title snapshots for cold list: %o', error)
+      }
+    }
+    const stillMissing = coldRecords.map(record => record.header.id).filter(id => !titles.has(id))
+    for (const id of stillMissing) {
+      try {
+        const file = path.join(homedir(), '.dsh', 'storages', 'session_projcache', 'sessions', `${id}.json`)
+        const parsed = JSON.parse(await readFile(file, 'utf8'))
+        const title = sessionTitleText(parsed?.record?.rows?.title?.val)
+        if (title) titles.set(id, title)
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          ctx.logger.warn('butler: could not read cached title for %s: %o', id, error)
+        }
+      }
+    }
+    return coldRecords.map(record => {
+      const summary = summaries.get(record.header.id)
+      return {
+        id: record.header.id,
+        workspace: record.header.cwd ?? summary?.cwd ?? '',
+        title: titles.get(record.header.id),
+        updatedAt: summary?.updatedAt ?? record.header.createdAt,
+        archived: archived.has(record.header.id),
+      }
+    })
+  }
+
   /**
    * Check whether a provider route currently has usable credentials. Reads the
    * route's declared apiKeyEnv/nativeAuth from the live settings + LLM
@@ -980,8 +1057,9 @@ export async function apply(ctx, config) {
     const offReport = ctx.tools.register(defineTool({
       name: 'butler_report',
       description: 'Aggregate a global progress report: every workspace project plan (from plan-keeper), live sessions '
-        + 'with their status and health flags, and the brief/alert outbox. Restricted to the registered butler session. '
-        + 'Use it to answer the user\'s "how is everything going" and to find target session ids for butler_send.',
+        + 'with their status and health flags, a read-only cold sessions list (persisted sessions with no live Agent; '
+        + 'archived sessions excluded, newest activity first), and the brief/alert outbox. Restricted to the registered '
+        + 'butler session. Use it to answer the user\'s "how is everything going" and to find target session ids for butler_send.',
       parameters: {},
       output: {
         schema: {
@@ -1078,6 +1156,23 @@ export async function apply(ctx, config) {
         }
         if (agents.length > MAX_SESSIONS_IN_REPORT) lines.push(`…${agents.length - MAX_SESSIONS_IN_REPORT} more sessions omitted.`)
 
+        // Cold sessions (read-only): helper reads the official index/summaries
+        // and optional title fallbacks without activating any Session.
+        try {
+          const signal = exec.signal ?? new AbortController().signal
+          const entries = await collectColdSessionEntries(signal)
+          const cold = buildColdSessionRows(entries, { now: Date.now(), limit: MAX_COLD_SESSIONS_IN_REPORT })
+          if (cold.total > 0) {
+            lines.push(`## Cold sessions (${cold.total})`)
+            for (const row of cold.rows) {
+              lines.push(`- ${row.shortId}  ${row.workspace}  ${truncate(row.title, 80)}  ${row.age}`)
+            }
+            if (cold.omitted > 0) lines.push(`... and ${cold.omitted} more`)
+          }
+        } catch (error) {
+          ctx.logger.warn('butler: could not build cold session list: %o', error)
+        }
+
         // Recent health flags, including sessions no longer live.
         const now = Date.now()
         const flagged = [...health.entries()].filter(([, entry]) =>
@@ -1113,7 +1208,8 @@ export async function apply(ctx, config) {
         if (failed.length > 10) lines.push(`…${failed.length - 10} older failed messages omitted.`)
         lines.push('delivered = queued into the target inbox, NOT consumed yet; it enters the target model context at its next step boundary '
           + 'and is marked consumed only when the target turn completes. Pending messages deliver when the target is live; '
-          + 'cold targets are resumed (load only) for delivery. A brief left unconsumed by an aborted/disposed turn returns to pending.')
+          + 'the butler actively resumes cold targets (load only, no turn) to deliver them — no need for the user to open them first. '
+          + 'A brief left unconsumed by an aborted/disposed turn returns to pending.')
 
         let report = lines.join('\n')
         if (report.length > REPORT_CHAR_BUDGET) {
@@ -1125,10 +1221,11 @@ export async function apply(ctx, config) {
     }))
     const offSend = ctx.tools.register(defineTool({
       name: 'butler_send',
-      description: 'Queue a brief for ANOTHER session (any session of this Harness, live now or opened later, not only subagents). '
+      description: 'Queue a brief for ANOTHER session (any session of this Harness, live now or cold/persisted, not only subagents). '
         + 'Restricted to the registered butler session. '
         + 'The durable outbox queues it within seconds; it enters the target\'s context at its next step boundary '
-        + '(a long-running step delays this). A cold target receives it after its session is opened. Write self-contained '
+        + '(a long-running step delays this). For a cold target the butler actively resumes it now (load only, no turn) and '
+        + 'delivers the brief; no user action is needed. Write self-contained '
         + 'briefs: the target does not share this conversation. Get target session ids from butler_report. '
         + 'targetSessionId accepts a full id or a unique prefix (for example the 8-character short id); an unknown/ambiguous '
         + 'id is rejected immediately with candidates and is never queued. "delivered" means queued into the target inbox, NOT consumed.',
@@ -1160,14 +1257,19 @@ export async function apply(ctx, config) {
             handoverAttached: { type: 'boolean' },
           },
         },
-        render: (_args, value) => [{
-          type: 'text',
-          text: `Brief ${value.messageId} queued for ${value.targetSessionId}`
-            + (value.requestedTargetSessionId && value.requestedTargetSessionId !== value.targetSessionId
-              ? ` (resolved from ${value.requestedTargetSessionId})` : '')
-            + `: ${value.delivery}`
-            + (value.handoverAttached ? ' (handover.md attached at ≤4000 chars)' : ''),
-        }],
+        render: (_args, value) => {
+          const delivery = String(value.delivery ?? '')
+          const resolvedInput = value.requestedTargetSessionId && value.requestedTargetSessionId !== value.targetSessionId
+            ? value.requestedTargetSessionId : undefined
+          const detail = delivery.startsWith('queued — ') ? delivery.slice('queued — '.length) : delivery
+          const text = resolvedInput === undefined
+            ? delivery
+            : `queued for ${value.targetSessionId} (resolved from ${resolvedInput}) — ${detail}`
+          return [{
+            type: 'text',
+            text: text + (value.handoverAttached ? ' (handover.md attached at ≤4000 chars)' : ''),
+          }]
+        },
       },
       isConcurrencySafe: () => false,
       async execute(args, exec) {
@@ -1218,8 +1320,8 @@ export async function apply(ctx, config) {
           targetSessionId,
           ...(requestedTargetSessionId === targetSessionId ? {} : { requestedTargetSessionId }),
           delivery: live
-            ? 'queued for delivery — NOT yet consumed; target is live and will receive it at its next step boundary (a long-running step delays this).'
-            : 'queued for delivery — NOT yet consumed; target is cold and will be resumed/delivered after it is opened or warmed.',
+            ? 'queued — the brief enters the target\'s context at its next step boundary and is marked consumed only when that turn completes. NOT consumed yet.'
+            : 'queued — butler is resuming the cold target now; the brief enters its context at the target\'s next step boundary and is marked consumed only when that turn completes. NOT consumed yet.',
           handoverAttached,
         }
       },
@@ -3599,7 +3701,7 @@ export async function apply(ctx, config) {
             kind: 'success',
             text: `Notice ${id.slice(0, 8)} queued for ${targetSessionId}`
               + (requestedTargetSessionId === targetSessionId ? '' : ` (resolved from ${requestedTargetSessionId})`)
-              + ` — NOT yet consumed (${live ? 'live: delivers at its next step boundary' : 'cold: delivers after it is opened'}).`,
+              + ` — NOT consumed yet (${live ? 'live: enters its context at its next step boundary' : 'cold: butler is resuming the target now'}).`,
           }
         }
         const previous = domain.global.get()

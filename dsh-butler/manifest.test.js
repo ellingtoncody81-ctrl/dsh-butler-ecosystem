@@ -12,7 +12,8 @@ import { randomUUID } from 'node:crypto'
 import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, credentialState,
   formatInterruptedTurnAlert, modelErrorFromEvent, SESSION_FILES, sessionShortId,
   sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
-  resolveSessionReference, formatSessionReferenceError } from './logic.js'
+  resolveSessionReference, formatSessionReferenceError,
+  buildColdSessionRows, sessionTitleFromSummary, sessionTitleText } from './logic.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -72,7 +73,7 @@ test('plugin_manager mutations are blocked for agents after the reload-hang inci
   const guard = index.slice(guardStart, guardStart + 1000)
   assert.match(guard, /exec\.name === 'plugin_manager' && exec\.agent/)
   assert.match(guard, /pluginManagerGuardReason\(exec\.arguments\?\.action\)/)
-  assert.match(index, /pluginManagerGuardReason[^\n]*from '\.\/logic\.js'/)
+  assert.match(index, /pluginManagerGuardReason[\s\S]{0,250}from '\.\/logic\.js'/)
   const logic = read('logic.js')
   assert.match(logic, /export function pluginManagerGuardReason\(action\)/)
   assert.match(logic, /插件重载只能靠用户重启 DSH/)
@@ -786,7 +787,7 @@ test('butler registers butler:conventions on the global prompt layer for every a
   assert.match(block, /order: TOOL_CONVENTIONS_SECTION\.order/)
   assert.match(block, /text: TOOL_CONVENTIONS_SECTION\.text/)
   assert.doesNotMatch(block, /agent\.ctx/, 'the convention is not limited to one agent')
-  assert.match(index, /TOOL_CONVENTIONS_SECTION,[\s\S]{0,250}from '\.\/logic\.js'/)
+  assert.match(index, /TOOL_CONVENTIONS_SECTION,[\s\S]{0,600}from '\.\/logic\.js'/)
   // The butler role stays per-agent and unchanged.
   assert.match(index, /agent\.ctx\.systemPrompt\.section\(\{\s*name: 'butler:role',\s*order: 9300,/)
   const logic = read('logic.js')
@@ -1230,28 +1231,47 @@ test('butler_send rejects unknown/ambiguous ids before queueing and resolves sho
       && /a1824596-aaaa-4b26-8be8-d4f837d46099/.test(error.message))
   assert.equal(h.outboxMap.size, 0, 'an ambiguous prefix never enters the outbox')
 
-  // Unique prefix to a cold persisted session: full id echoed, delivered != consumed.
+  const COLD_DELIVERY = 'queued — butler is resuming the cold target now; the brief enters its context at the target\'s next step boundary and is marked consumed only when that turn completes. NOT consumed yet.'
+  const LIVE_DELIVERY = 'queued — the brief enters the target\'s context at its next step boundary and is marked consumed only when that turn completes. NOT consumed yet.'
+
+  // Unique prefix to a cold persisted session: full id echoed, active-resume wording.
   const cold = await run({ targetSessionId: 'a1824596-52d1' })
   assert.equal(cold.targetSessionId, 'session-a1824596-52d1-4b26-8be8-d4f837d46098')
   assert.equal(cold.requestedTargetSessionId, 'a1824596-52d1')
-  assert.match(cold.delivery, /NOT yet consumed/)
-  assert.match(cold.delivery, /target is cold/)
+  assert.equal(cold.delivery, COLD_DELIVERY)
+  assert.doesNotMatch(cold.delivery, /opened or warmed/)
+  assert.equal(h.tool.output.render({}, cold)[0].text,
+    'queued for session-a1824596-52d1-4b26-8be8-d4f837d46098 (resolved from a1824596-52d1) — '
+      + COLD_DELIVERY.slice('queued — '.length),
+    'short prefix render keeps the resolved explanation and the active-resume body')
   const coldRecord = h.outboxMap.get(cold.messageId)
   assert.equal(coldRecord.targetSessionId, 'session-a1824596-52d1-4b26-8be8-d4f837d46098')
   assert.equal(coldRecord.targetInput, 'a1824596-52d1')
   assert.equal(coldRecord.status, 'pending')
 
-  // Short id for the live session: resolves to the full id, unchanged delivery.
-  const live = await run({ targetSessionId: h.liveId.slice('session-'.length, 'session-'.length + 8) })
-  assert.equal(live.targetSessionId, h.liveId)
-  assert.match(live.delivery, /NOT yet consumed/)
-  assert.match(live.delivery, /target is live/)
+  // Full cold id: no resolved prefix, exact cold wording.
+  const coldFull = await run({ targetSessionId: 'session-a1824596-52d1-4b26-8be8-d4f837d46098' })
+  assert.equal(coldFull.targetSessionId, 'session-a1824596-52d1-4b26-8be8-d4f837d46098')
+  assert.equal(coldFull.requestedTargetSessionId, undefined)
+  assert.equal(coldFull.delivery, COLD_DELIVERY)
+  assert.equal(h.tool.output.render({}, coldFull)[0].text, COLD_DELIVERY)
 
-  // Full correct id still works unchanged.
+  // Short id for the live session: resolves to the full id, live wording with resolved prefix.
+  const liveShort = h.liveId.slice('session-'.length, 'session-'.length + 8)
+  const live = await run({ targetSessionId: liveShort })
+  assert.equal(live.targetSessionId, h.liveId)
+  assert.equal(live.requestedTargetSessionId, liveShort)
+  assert.equal(live.delivery, LIVE_DELIVERY)
+  assert.equal(h.tool.output.render({}, live)[0].text,
+    `queued for ${h.liveId} (resolved from ${liveShort}) — ${LIVE_DELIVERY.slice('queued — '.length)}`)
+
+  // Full correct id still works unchanged: exact live wording, no resolved prefix.
   const full = await run({ targetSessionId: h.liveId })
   assert.equal(full.targetSessionId, h.liveId)
   assert.equal(full.requestedTargetSessionId, undefined)
-  assert.equal(h.outboxMap.size, 3)
+  assert.equal(full.delivery, LIVE_DELIVERY)
+  assert.equal(h.tool.output.render({}, full)[0].text, LIVE_DELIVERY)
+  assert.equal(h.outboxMap.size, 4)
 })
 
 // Exercise the delivered-vs-consumed lifecycle helpers with an in-memory outbox.
@@ -1322,7 +1342,121 @@ test('brief lifecycle hooks are wired and cold delivery failures are readable', 
   assert.match(index, /failureReason = unknownSession \? 'unknown session id' : 'cold target resume failed'/)
   assert.match(index, /SessionPersistenceNotFoundError/)
   assert.match(index, /earlierPending/)
-  assert.match(index, /NOT yet consumed/)
+  assert.match(index, /NOT consumed yet/)
+  assert.match(index, /butler is resuming the cold target now/)
+  assert.match(index, /the butler actively resumes cold targets \(load only, no turn\) to deliver them/)
+  assert.doesNotMatch(index, /opened or warmed/)
+  assert.doesNotMatch(index, /after it is opened/)
+})
+
+// Exercise the real cold-session collector with fake official services and an
+// in-memory projection-cache fallback (never touches the real filesystem).
+function coldSessionHarness(now = 1_800_000_000_000) {
+  const index = read('index.js')
+  const start = index.indexOf('  const collectColdSessionEntries = async (signal) => {')
+  const end = index.indexOf('  const providerCredentialStatus = async (provider) => {', start)
+  const block = index.slice(start, end)
+  const ids = {
+    a: 'session-aaaa1111-0000-0000-0000-000000000001',
+    b: 'session-bbbb2222-0000-0000-0000-000000000002',
+    c: 'session-cccc3333-0000-0000-0000-000000000003',
+    d: 'session-dddd4444-0000-0000-0000-000000000004',
+    e: 'session-eeee5555-0000-0000-0000-000000000005',
+    live: 'session-11111111-0000-0000-0000-000000000006',
+    sub: 'session-ffff6666-0000-0000-0000-000000000007',
+  }
+  const records = [
+    { header: { id: ids.a, cwd: 'C:\\ws\\default-workspace', createdAt: now - 10_000 }, live: false, persisted: true },
+    { header: { id: ids.b, cwd: 'E:\\valorant source', createdAt: now - 20_000 }, live: false, persisted: true },
+    { header: { id: ids.c, cwd: 'C:\\ws', createdAt: now - 30_000 }, live: false, persisted: true },
+    { header: { id: ids.d, cwd: 'C:\\ws', createdAt: now - 40_000 }, live: false, persisted: true },
+    { header: { id: ids.e, cwd: 'C:\\ws', createdAt: now - 50_000 }, live: false, persisted: true },
+    { header: { id: ids.live, cwd: 'C:\\ws', createdAt: now - 60_000 }, live: true, persisted: true },
+    { header: { id: ids.sub, cwd: 'C:\\ws', createdAt: now - 70_000, origin: 'subagent' }, live: false, persisted: true },
+  ]
+  const summaries = [
+    { sessionId: ids.a, cwd: 'C:\\ws\\default-workspace', updatedAt: now - 60_000,
+      projections: { kind: 'cached', asOfSeq: 1, values: { title: { title: 'Project A' } } } },
+    { sessionId: ids.b, updatedAt: now - 120_000, projections: { kind: 'cached', asOfSeq: 1, values: {} } },
+    { sessionId: ids.c, updatedAt: now - 180_000 },
+    { sessionId: ids.d, updatedAt: now - 240_000 },
+    { sessionId: ids.e, updatedAt: now - 300_000,
+      projections: { kind: 'cached', asOfSeq: 1, values: { title: { title: 'Archived E' } } } },
+  ]
+  const ctx = {
+    get: service => {
+      if (service === 'sessionQuery') {
+        return {
+          listSessions: async () => records,
+          readTitleSnapshots: async missing => missing.map(id => id === ids.b
+            ? { sessionId: id, status: 'fulfilled', value: { title: { title: 'Project B' } } }
+            : { sessionId: id, status: 'fulfilled', value: {} }),
+        }
+      }
+      if (service === 'workspaceRegistry') return { archivedSessionIds: [ids.e] }
+      if (service === 'sessionController') return { list: async () => ({ items: summaries }) }
+      return undefined
+    },
+    agents: { list: () => [{ session: { id: ids.live } }] },
+    logger: { warn() {} },
+  }
+  const readFile = async target => {
+    if (target.includes(ids.c)) {
+      return JSON.stringify({ record: { rows: { title: { val: { title: 'Project C' } } } } })
+    }
+    const error = new Error('ENOENT')
+    error.code = 'ENOENT'
+    throw error
+  }
+  const { collectColdSessionEntries } = runInNewContext(`${block}\n;({ collectColdSessionEntries })`, {
+    ctx, path, homedir: () => 'C:/home', readFile,
+    sessionTitleFromSummary, sessionTitleText,
+  })
+  return { collectColdSessionEntries, ids, now }
+}
+
+test('cold sessions take titles from summary projections, then title snapshots, then projcache', async () => {
+  const h = coldSessionHarness()
+  const entries = await h.collectColdSessionEntries(new AbortController().signal)
+  assert.deepEqual(entries.map(entry => entry.id), [h.ids.a, h.ids.b, h.ids.c, h.ids.d, h.ids.e],
+    'live and subagent sessions are excluded; archived is passed through for the row helper to filter')
+  assert.equal(entries.find(entry => entry.id === h.ids.a).title, 'Project A',
+    'title comes from summary.projections.values.title, not summary.title')
+  assert.equal(entries.find(entry => entry.id === h.ids.b).title, 'Project B',
+    'fallback to official sessionQuery.readTitleSnapshots')
+  assert.equal(entries.find(entry => entry.id === h.ids.c).title, 'Project C',
+    'final fallback reads the projection cache')
+  assert.equal(entries.find(entry => entry.id === h.ids.d).title, undefined,
+    'a genuinely titleless session stays undefined for buildColdSessionRows')
+  assert.equal(entries.find(entry => entry.id === h.ids.e).archived, true)
+  const view = buildColdSessionRows(entries, { now: h.now })
+  assert.equal(view.total, 4, 'archived excluded from the cold section')
+  assert.deepEqual(view.rows.map(row => row.title).sort(), ['(untitled)', 'Project A', 'Project B', 'Project C'])
+  assert.equal(view.rows.some(row => row.id === h.ids.e), false)
+})
+
+test('cold-session helper is read-only, archived-excluding and truncated', () => {
+  const index = read('index.js')
+  const helperStart = index.indexOf('  const collectColdSessionEntries = async (signal) => {')
+  const helperEnd = index.indexOf('  const providerCredentialStatus = async (provider) => {', helperStart)
+  assert.ok(helperStart > 0 && helperEnd > helperStart, 'cold collector present')
+  const helper = index.slice(helperStart, helperEnd)
+  assert.match(helper, /ctx\.get\('sessionQuery'\)/, 'uses official sessionQuery')
+  assert.match(helper, /await query\.listSessions\(signal\)/, 'calls listSessions directly')
+  assert.match(helper, /await query\.readTitleSnapshots\(missing, signal\)/, 'official title-snapshot fallback')
+  assert.match(helper, /sessionTitleFromSummary\(/, 'extracts title from summary projections')
+  assert.match(helper, /session_projcache/, 'projection cache is the final fallback only')
+  assert.match(helper, /ctx\.get\('workspaceRegistry'\)\?\.archivedSessionIds/, 'excludes archivedSessionIds from the registry')
+  assert.match(helper, /controller\.list\(\{\}, signal\)/, 'uses official summaries for title and last activity')
+  assert.doesNotMatch(helper, /workspace\.json|agents\.resume|observeSession|readSessionMarkdown/,
+    'cold listing must not read workspace.json, resume/wake agents, or open session files')
+  const reportStart = index.indexOf("name: 'butler_report'")
+  const reportBlock = index.slice(reportStart, index.indexOf("name: 'butler_send'", reportStart))
+  assert.match(reportBlock, /collectColdSessionEntries\(signal\)/)
+  assert.match(reportBlock, /buildColdSessionRows\(entries/, 'filters/sorts/truncates via the tested pure helper')
+  assert.match(reportBlock, /if \(cold\.total > 0\) \{/, 'omits the section when no cold sessions remain')
+  assert.match(reportBlock, /## Cold sessions \(\$\{cold\.total\}\)/)
+  assert.match(reportBlock, /\.\.\. and \$\{cold\.omitted\} more/)
 })
 
 test('butler_report shows handover status, butler_send can attach handover, and sessions auto-provision', () => {
