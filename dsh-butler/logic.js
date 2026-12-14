@@ -27,6 +27,152 @@ export function formatRoute(selection) {
 }
 
 /**
+ * Actionable advice for one model failure, keyed on its code and HTTP status.
+ * The status is checked first where it is more specific than the code (an
+ * adapter reports a 429 as RATE_LIMIT but a bare 401 arrives as HTTP_401);
+ * message text is never parsed, so a localized provider string cannot change
+ * the classification.
+ * @param code - normalized LlmFailure code (e.g. TIMEOUT, HTTP_502).
+ * @param status - optional provider HTTP status.
+ * @returns one short Chinese advice line telling the user what to do next.
+ */
+export function failureAdvice(code, status) {
+  const c = String(code || 'UNKNOWN').toUpperCase()
+  if (c === 'RATE_LIMIT' || status === 429) return '限流，稍等或换模型'
+  if (c === 'AUTH' || c === 'MISSING_CREDENTIAL' || c === 'INVALID_CREDENTIAL'
+    || c === 'ACCOUNT_SIGN_IN_REQUIRED' || c === 'ACCOUNT_TOKEN_INVALID'
+    || status === 401 || status === 403) return '凭据问题，重试无用，需检查 API key / 账户配置'
+  if (c === 'QUOTA' || c === 'ACCOUNT_QUOTA') return '余额耗尽，需充值或换 provider'
+  if (c === 'CONTENT_REFUSED' || status === 422) return '内容被拒，修改输入后重试'
+  if (c === 'CONTEXT_WINDOW_EXCEEDED') return '上下文超限，压缩该会话（butler_compact）或开新会话'
+  if (c === 'UNKNOWN_MODEL' || c === 'NO_ADAPTER' || c === 'MODEL_UNSUPPORTED'
+    || c === 'DISCOVERY_FAILED' || c === 'DISCOVERY_UNSUPPORTED' || c.startsWith('INVALID_MODEL')) {
+    return '模型路由无效，换模型'
+  }
+  if (c === 'TIMEOUT' || c === 'TRANSPORT' || c === 'SERVER' || c === 'STREAM_CLOSED'
+    || c === 'MALFORMED_RESPONSE' || c === 'EMPTY_RESPONSE' || c === 'PI_AI_ERROR'
+    || (status !== undefined && status >= 500)) return '重试，或换 provider / 模型'
+  if (c === 'ABORTED') return '请求被中断（通常是人为停止），如非本意请重试'
+  return '重试；反复出现则换 provider / 模型'
+}
+
+/**
+ * Whether a first-token alert is due for one in-flight model request: the
+ * request started (``start`` frame seen) but NO chunk has arrived since, and
+ * the elapsed time exceeds the threshold. A request that produced any chunk is
+ * SLOW, never stuck, so thinking tokens can never trigger this.
+ * @param stuck - the per-session in-flight state, or undefined.
+ * @param now - current epoch milliseconds.
+ * @param thresholdMs - how long a request may go with zero tokens.
+ * @returns whether to alert (callers must then set ``stuck.alerted``).
+ */
+export function firstTokenStuckDue(stuck, now, thresholdMs) {
+  if (!stuck || stuck.chunked || stuck.alerted) return false
+  if (typeof stuck.startedAt !== 'number') return false
+  return now - stuck.startedAt > thresholdMs
+}
+
+/**
+ * Render the butler alert for one model failure. Only facts the host actually
+ * reported are printed; a missing route, status or requestId is omitted rather
+ * than shown as "undefined", so the user can trust every field present.
+ * @param failure - the observed failure facts.
+ * @param sessionId - the session that failed.
+ * @param consecutiveErrors - consecutive failures in that session.
+ * @param route - provider/model[@effort] display string, may be empty.
+ * @param now - failed-at epoch milliseconds.
+ * @returns the alert text queued to the butler.
+ */
+export function formatFailureAlert({ sessionId, code, status, message, requestId, route, consecutiveErrors, now }) {
+  const lines = ['⚠️ 模型故障', `会话：${sessionId}`]
+  if (route) lines.push(`路由：${route}`)
+  const codeLine = String(code || 'UNKNOWN') + (status === undefined ? '' : ` (HTTP ${status})`)
+  lines.push(`错误：${codeLine} ${truncate(String(message || ''), 300)}`.trim())
+  if (requestId) lines.push(`requestId：${requestId}`)
+  lines.push(`连续失败：${consecutiveErrors} 次`)
+  if (now) lines.push(`时间：${new Date(now).toISOString()}`)
+  lines.push(`建议：${failureAdvice(code, status)}`)
+  return lines.join('\n')
+}
+
+/**
+ * Render the alert for a request that produced NO token beyond the threshold.
+ * @param stuck - the in-flight state (provider/model/effort when known).
+ * @param sessionId - the stuck session.
+ * @param now - detection epoch milliseconds.
+ * @returns the alert text queued to the butler.
+ */
+export function formatStuckAlert({ sessionId, route, turn, step, startedAt, now }) {
+  const seconds = Math.max(0, Math.round((now - startedAt) / 1000))
+  const lines = [
+    '🚨 模型无响应（疑似卡死）',
+    `会话：${sessionId}`,
+    `请求已发出 ${seconds} 秒，零 token 返回（宿主自动重试窗口约 60 秒，判断其未能自行恢复）`,
+  ]
+  if (route) lines.push(`路由：${route}`)
+  if (turn !== undefined) lines.push(`位置：turn ${turn} step ${step}`)
+  lines.push(`时间：${new Date(now).toISOString()}`)
+  lines.push('建议：打开该会话中断本回合，然后降低 effort 或换模型重试。')
+  lines.push('（本告警只报告，不会中断该会话。）')
+  return lines.join('\n')
+}
+
+/** Render the recovery notice for a session that stopped failing. */
+export function formatRecoveryNotice({ sessionId, kind, since }) {
+  const minutes = since ? Math.max(1, Math.round((Date.now() - since) / 60000)) : undefined
+  return `✅ 已恢复：${sessionId} 模型响应恢复正常`
+    + (kind ? `（上次故障：${kind}` : '（')
+    + (minutes === undefined ? '' : `，历时约 ${minutes} 分钟`)
+    + '）。'
+}
+
+/**
+ * Short, stable handle for one dispatched message, used in alerts so the butler
+ * can look the record up in the outbox without the alert carrying the brief.
+ * @param messageId - the outbox record id.
+ * @returns the first eight characters.
+ */
+export function shortId(messageId) {
+  return String(messageId || '').slice(0, 8)
+}
+
+/**
+ * Render ONE completion alert for every brief that a single turn finished.
+ *
+ * Several briefs sent to a session WHILE it was already running are steered into
+ * the same turn, so one turn end completes them all. Emitting one alert per
+ * brief made the butler's conversation receive a burst of near-identical
+ * notifications in the same millisecond, each embedding the original brief
+ * text. The ids alone identify the work; the butler reads the outbox for detail.
+ *
+ * @param targetSessionId - the session that finished the turn.
+ * @param turn - the finished turn number.
+ * @param workspace - the session workspace, or an empty/unknown string.
+ * @param messageIds - every brief consumed by this turn (at least one).
+ * @param now - completion epoch milliseconds.
+ * @returns the single alert text.
+ */
+export function formatCompletionAlert({ targetSessionId, turn, workspace, messageIds, now }) {
+  const ids = messageIds.map(shortId)
+  const count = ids.length
+  const time = now ? new Date(now).toISOString() : 'unknown'
+  const lines = [
+    `✅ DISPATCHED TASK${count === 1 ? '' : 'S'} FINISHED (${count}) — report to the user now, as your first output.`,
+    `会话：${targetSessionId}`,
+  ]
+  if (workspace && workspace !== 'unknown') lines.push(`工作区：${workspace}`)
+  lines.push(`收轮：turn ${turn}，${time}`)
+  lines.push(`派发：${ids.map(id => `#${id}`).join('、')}`)
+  lines.push('详情请看 butler_report 的 outbox（按上面的短号查原文）。')
+  lines.push('回复首行：' + (count === 1
+    ? '"✅ <任务>: <结果>"（或 "⚠️ <任务>: <缺什么>"）'
+    : `逐条列出这 ${count} 项的结果，每行 "✅/⚠️ <任务>: <结果>"`))
+  lines.push('不要回答无关问题，也不要等用户来问。')
+  lines.push('核对请读 .butler/evidence/*.md、session-search 或原始会话日志——绝不用 turn outline 预览。')
+  return lines.join('\n')
+}
+
+/**
  * Whether a persisted health record should be pruned: only dead (non-live)
  * sessions unseen beyond the retention window. Live sessions keep records
  * regardless of age; Map membership is irrelevant (startup loads all records).

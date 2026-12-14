@@ -120,11 +120,16 @@ test('watches are persisted and keyed per message so briefs queue up', () => {
 // and then answered an unrelated question without ever telling the user the
 // dispatched task had finished. The notice must DEMAND a first-line report.
 test('the dispatch notice orders a first-line report to the user', () => {
+  const logic = read('logic.js')
+  // The notice is now ONE merged alert per turn (see formatCompletionAlert).
+  assert.match(logic, /DISPATCHED TASK\$\{count === 1 \? '' : 'S'\} FINISHED/, 'alert text is imperative')
+  assert.match(logic, /report to the user now, as your first output/, 'the report must be the first output')
+  assert.match(logic, /✅ <任务>: <结果>/, 'a concrete report format is given')
+  assert.match(logic, /不要回答无关问题/, 'the measured failure is named')
   const index = read('index.js')
-  assert.match(index, /DISPATCHED TASK FINISHED — report this to the user now/, 'alert text is imperative')
-  assert.match(index, /as your first output/, 'the report must be the first output')
-  assert.match(index, /✅ <task>: <outcome>/, 'a concrete report format is given')
-  assert.match(index, /Do not answer an unrelated question instead/, 'the measured failure is named')
+  // Merging must be scoped to one turn end, not one alert per queued watch.
+  assert.match(index, /formatCompletionAlert\(\{/, 'turn end renders the merged alert')
+  assert.doesNotMatch(index, /queueToButler\(targetId,\s*`DISPATCHED/, 'no per-watch alert remains')
   const role = index.slice(index.indexOf('PROACTIVE REPORTING'), index.indexOf('PROACTIVE REPORTING') + 1600)
   assert.match(role, /FIRST output to the user must be a short result report/,
     'the role text repeats the requirement, not just "should report"')
@@ -295,4 +300,40 @@ test('compactRefusal guards running agents, self-compaction and missing routes',
   assert.equal(grew.savedTokens, -50)
 
   assert.equal(compactTokenDelta({ beforeTokens: NaN, afterTokens: undefined, shadowedTokens: null }).savedTokens, 0)
+})
+
+// The monitor is wired to host events by NAME. A typo here fails silently at
+// runtime (the listener simply never fires), so assert the exact names the
+// host declares in dsh-agent/src/runtime-types.ts plus the frame fields used.
+test('the model-health monitor listens to real host events with the fields it reads', () => {
+  const src = read('index.js')
+
+  for (const event of ['agent/request-error', 'agent/assistant-stream', 'agent/turn-stopping', 'agent/pre-step']) {
+    assert.ok(src.includes(`ctx.on('${event}'`), `monitor must subscribe to ${event}`)
+  }
+  // request-error carries the structured failure facts.
+  for (const field of ['code', 'status', 'message', 'requestId']) {
+    assert.ok(src.includes(`payload.failure.${field}`), `failure alert must read failure.${field}`)
+  }
+  // Stream frames: start opens the window, chunk proves liveness, end closes it.
+  assert.match(src, /frame\.type === 'start'/)
+  assert.match(src, /frame\.type === 'chunk'/)
+  assert.match(src, /frame\.type === 'end'/)
+  // pre-step supplies the route used for attribution.
+  assert.ok(src.includes('payload.modelSelection'), 'route attribution reads pre-step modelSelection')
+
+  // A stuck alert is only ever queued; the monitor must never abort or steer.
+  const monitor = src.slice(src.indexOf("const inflight = new Map()"), src.indexOf('const RETENTION_MS'))
+  assert.doesNotMatch(monitor, /\.abort\(|\.steer\(|\.interrupt\(/, 'the monitor must never interrupt a session')
+  assert.doesNotMatch(monitor, /return next\(\)\s*;?\s*\}\s*\)\)\s*\/\/ noop/, 'sanity')
+  // Both waterfall listeners must delegate, never swallow the event.
+  assert.equal((monitor.match(/return next\(\)/g) || []).length, 2,
+    'request-error and pre-step must both delegate to next()')
+})
+
+test('first-token threshold defaults past the host retry window (~60s)', () => {
+  const src = read('index.js')
+  const match = src.match(/firstTokenTimeoutMs: z\.number\(\)\.min\(\d+\)\.default\((\d+)\)/)
+  assert.ok(match, 'firstTokenTimeoutMs must be configurable')
+  assert.equal(Number(match[1]), 90000, '90s exceeds the ~60s host retry window')
 })

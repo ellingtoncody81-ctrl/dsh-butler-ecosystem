@@ -9,6 +9,8 @@ import {
   shouldPruneHealth, shouldPruneDelivered, deliveryDecision,
   observeStatus, runningTimeOf, stallDue, observeTurnStopping, stallNoticeDue,
   workspaceDeleteProblem, butlerIdentityDecision,
+  failureAdvice, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice,
+  formatCompletionAlert, shortId,
 } from './logic.js'
 
 const MIN = 60000
@@ -282,4 +284,243 @@ test('butlerIdentityDecision denies subagents, other cwds, and older sessions', 
     'a session older than the registration is not a fork of it')
   assert.equal(butlerIdentityDecision({ ...REG, ...forkedCaller, callerCreatedAt: undefined }).action, 'deny',
     'unknown creation time never migrates')
+})
+// ---------------------------------------------------------------------------
+// Model failure monitoring (monitor design: .butler/evidence/model-error-monitor-design.md)
+// ---------------------------------------------------------------------------
+
+test('failureAdvice maps every requested failure class to an actionable line', () => {
+  // Timeout / transport / server / stream break -> retry or switch provider.
+  for (const code of ['TIMEOUT', 'TRANSPORT', 'SERVER', 'STREAM_CLOSED']) {
+    assert.match(failureAdvice(code), /重试/, `${code} must suggest retrying`)
+  }
+  assert.match(failureAdvice('RATE_LIMIT'), /限流/)
+  assert.match(failureAdvice('HTTP_429', 429), /限流/, 'a bare 429 status is a rate limit too')
+  // Credential problems must say retrying is useless — the user has to act.
+  for (const code of ['AUTH', 'INVALID_CREDENTIAL', 'ACCOUNT_SIGN_IN_REQUIRED']) {
+    assert.match(failureAdvice(code), /凭据问题/, `${code} is a credential problem`)
+    assert.match(failureAdvice(code), /重试无用/, `${code} must warn that retrying cannot help`)
+  }
+  assert.match(failureAdvice('HTTP_401', 401), /凭据问题/)
+  assert.match(failureAdvice('CONTENT_REFUSED'), /内容被拒/)
+  assert.match(failureAdvice('CONTENT_REFUSED', 422), /内容被拒/, 'a 422 moderation status classifies the same')
+  assert.match(failureAdvice('CONTEXT_WINDOW_EXCEEDED'), /上下文超限/)
+  for (const code of ['UNKNOWN_MODEL', 'NO_ADAPTER']) {
+    assert.match(failureAdvice(code), /路由无效/, `${code} is a bad route`)
+  }
+  for (const code of ['QUOTA', 'ACCOUNT_QUOTA']) {
+    assert.match(failureAdvice(code), /余额|充值/, `${code} is billing`)
+  }
+  // Unknown codes still get usable advice rather than an empty string.
+  assert.ok(failureAdvice('SOMETHING_NEW').length > 0)
+  assert.ok(failureAdvice(undefined).length > 0)
+})
+
+test('the 2-minute outage scenario: TIMEOUT repeats classify identically and never flip class', () => {
+  // The real Xash incident: a request that never produced a first token.
+  assert.equal(failureAdvice('TIMEOUT'), failureAdvice('TIMEOUT', undefined))
+  // A 5xx from the relay must NOT be reported as a credential problem.
+  assert.doesNotMatch(failureAdvice('SERVER', 503), /凭据/)
+  assert.match(failureAdvice('SERVER', 503), /重试/)
+})
+
+test('firstTokenStuckDue fires only for a request with zero tokens past the threshold', () => {
+  const t0 = 1_000_000
+  const THRESHOLD = 90_000
+  const open = { startedAt: t0, alerted: false, chunked: false }
+
+  assert.equal(firstTokenStuckDue(open, t0 + 89_000, THRESHOLD), false, 'not yet past 90s')
+  assert.equal(firstTokenStuckDue(open, t0 + 90_000, THRESHOLD), false, 'exactly at the threshold is not yet due')
+  assert.equal(firstTokenStuckDue(open, t0 + 91_000, THRESHOLD), true, 'past the threshold is stuck')
+
+  // SLOW is not DEAD: one chunk — even a reasoning token — proves liveness.
+  assert.equal(firstTokenStuckDue({ ...open, chunked: true }, t0 + 600_000, THRESHOLD), false,
+    'a long thinking phase that emitted tokens must never alert')
+
+  // One alert per request.
+  assert.equal(firstTokenStuckDue({ ...open, alerted: true }, t0 + 600_000, THRESHOLD), false,
+    'the same request is not re-alerted')
+
+  // No request in flight, or a cleared window, is never stuck.
+  assert.equal(firstTokenStuckDue(undefined, t0 + 600_000, THRESHOLD), false, 'no open request')
+  assert.equal(firstTokenStuckDue({ alerted: false, chunked: false }, t0 + 600_000, THRESHOLD), false,
+    'an entry without a start time is not stuck')
+})
+
+test('formatFailureAlert carries every field the user needs to act', () => {
+  const text = formatFailureAlert({
+    sessionId: 'session-a1824596',
+    code: 'TIMEOUT',
+    status: 504,
+    message: 'Request timed out after 120s',
+    requestId: 'req-abc123',
+    route: 'a/gpt-6.2-sol@high',
+    consecutiveErrors: 3,
+    now: 1_766_000_000_000,
+  })
+  assert.match(text, /模型故障/)
+  assert.match(text, /session-a1824596/, 'names the session')
+  assert.match(text, /a\/gpt-6\.2-sol@high/, 'names the provider/model/effort')
+  assert.match(text, /TIMEOUT/, 'names the error code')
+  assert.match(text, /HTTP 504/, 'includes the HTTP status when present')
+  assert.match(text, /Request timed out/, 'quotes the provider message')
+  assert.match(text, /req-abc123/, 'includes the requestId for relay troubleshooting')
+  assert.match(text, /连续失败：3 次/)
+  assert.match(text, /建议：/, 'ends with actionable advice')
+  assert.match(text, /重试/)
+})
+
+test('formatFailureAlert omits absent fields instead of printing undefined', () => {
+  const text = formatFailureAlert({ sessionId: 's1', code: 'QUOTA', message: 'no balance', consecutiveErrors: 1 })
+  assert.doesNotMatch(text, /undefined/)
+  assert.doesNotMatch(text, /requestId/)
+  assert.doesNotMatch(text, /路由：/)
+  assert.match(text, /余额|充值/, 'still advises on the balance problem')
+})
+
+test('formatStuckAlert names the route and never claims it will interrupt', () => {
+  const startedAt = 1_766_000_000_000
+  const text = formatStuckAlert({
+    sessionId: 'session-a1824596',
+    route: 'a/gpt-6.2-sol@high',
+    turn: 12,
+    step: 3,
+    startedAt,
+    now: startedAt + 95_000,
+  })
+  assert.match(text, /疑似卡死/)
+  assert.match(text, /95 秒/, 'states how long the request has been silent')
+  assert.match(text, /a\/gpt-6\.2-sol@high/)
+  assert.match(text, /turn 12 step 3/)
+  assert.match(text, /不会中断/, 'the alert is a report, never an interruption')
+  assert.match(text, /建议：/)
+})
+
+test('formatRecoveryNotice reports recovery once with the prior failure', () => {
+  const text = formatRecoveryNotice({ sessionId: 's1', kind: 'TIMEOUT: x', since: Date.now() - 5 * MIN })
+  assert.match(text, /已恢复/)
+  assert.match(text, /s1/)
+  assert.match(text, /TIMEOUT/)
+  assert.match(text, /分钟/)
+  // A notice with no known incident still renders cleanly.
+  assert.doesNotMatch(formatRecoveryNotice({ sessionId: 's2' }), /undefined/)
+})
+
+test('a retried request inside one turn does not re-alert (one alert per turn)', () => {
+  // The host reopens a fresh `start` window per retry. The monitor carries the
+  // alert flag across those retries within the same turn, so a bad turn with 5
+  // failed attempts still produces exactly one alert.
+  const t0 = 5_000_000
+  const THRESHOLD = 90_000
+  const carry = (previous, frame) => {
+    const alertedThisTurn = previous !== undefined && previous.turn === frame.turn && previous.alerted
+    return { startedAt: t0, alerted: Boolean(alertedThisTurn), chunked: false, turn: frame.turn, step: frame.step }
+  }
+
+  let state = carry(undefined, { turn: 7, step: 1 })
+  assert.equal(firstTokenStuckDue(state, t0 + 91_000, THRESHOLD), true, 'the first attempt alerts')
+  state.alerted = true
+
+  // Retry 2..5 of the SAME turn reopen the window; none may alert again.
+  for (const step of [1, 1, 1, 1]) {
+    state = carry(state, { turn: 7, step })
+    assert.equal(firstTokenStuckDue(state, t0 + 91_000, THRESHOLD), false, 'a retry in the same turn is silent')
+  }
+
+  // The NEXT turn is a new incident and may alert again.
+  state = carry(state, { turn: 8, step: 1 })
+  assert.equal(firstTokenStuckDue(state, t0 + 91_000, THRESHOLD), true, 'a new turn re-arms')
+})
+
+// ---------------------------------------------------------------------------
+// Completion-alert merging (evidence: .butler/evidence/alert-merge.md)
+// The 12:39:30 incident: four briefs to a RUNNING session were steered into one
+// turn; turn end emitted four near-identical alerts in the same millisecond.
+// ---------------------------------------------------------------------------
+
+const INCIDENT_IDS = [
+  'a516773c-0000-4000-8000-000000000001',
+  '0dc6b849-0000-4000-8000-000000000002',
+  '1707557f-0000-4000-8000-000000000003',
+  '275bc06e-0000-4000-8000-000000000004',
+]
+const INCIDENT = {
+  targetSessionId: 'session-a1824596-52d1-4b26-8be8-d4f837d46098',
+  turn: 4,
+  workspace: 'E:\\valorant source',
+  now: 1797223170328,
+}
+
+test('shortId is the stable 8-char handle used in alerts', () => {
+  assert.equal(shortId('a516773c-1111-2222-3333-444455556666'), 'a516773c')
+  assert.equal(shortId(''), '')
+  assert.equal(shortId(undefined), '')
+})
+
+test('four briefs completing in ONE turn produce exactly ONE alert', () => {
+  const text = formatCompletionAlert({ ...INCIDENT, messageIds: INCIDENT_IDS })
+  // One alert, not four: the incident header appears once.
+  assert.equal((text.match(/DISPATCHED TASK/g) || []).length, 1, 'a single header')
+  assert.match(text, /\(4\)/, 'states how many completed')
+  // Every brief is still accounted for by its short id.
+  for (const id of INCIDENT_IDS) {
+    const short = id.slice(0, 8)
+    assert.ok(text.includes(`#${short}`), `lists #${short}`)
+  }
+  assert.match(text, /session-a1824596/, 'names the session')
+  assert.match(text, /turn 4/, 'names the turn')
+  assert.match(text, /逐条列出这 4 项/, 'asks for one result line per brief')
+})
+
+test('the merged alert does NOT embed the original brief text', () => {
+  const text = formatCompletionAlert({ ...INCIDENT, messageIds: INCIDENT_IDS })
+  // The old format quoted the brief; the new one never does.
+  assert.doesNotMatch(text, /after your brief/, 'no brief excerpt')
+  assert.doesNotMatch(text, /项目 lead 任务/, 'no brief body')
+  assert.doesNotMatch(text, /…/, 'no truncated brief tail')
+  // Detail is deferred to the outbox instead of being copied.
+  assert.match(text, /outbox/, 'points at the outbox for detail')
+})
+
+test('a merged alert stays small no matter how many briefs it covers', () => {
+  const few = formatCompletionAlert({ ...INCIDENT, messageIds: INCIDENT_IDS.slice(0, 1) })
+  const many = formatCompletionAlert({
+    ...INCIDENT,
+    messageIds: Array.from({ length: 12 }, (_, i) => `${String(i).padStart(8, 'a')}-x`),
+  })
+  // Budget: the alert must stay well under the ~600 chars each OLD alert cost,
+  // even with 12 briefs. Ids are the only per-brief cost.
+  assert.ok(few.length < 600, `single alert ${few.length} chars`)
+  assert.ok(many.length < 900, `12-brief alert ${many.length} chars`)
+  // Per-brief growth is just the id, ~10 chars.
+  assert.ok(many.length - few.length < 12 * 12, 'growth is one short id per brief')
+})
+
+test('a single brief still reads correctly and singular', () => {
+  const text = formatCompletionAlert({ ...INCIDENT, messageIds: INCIDENT_IDS.slice(0, 1) })
+  assert.match(text, /DISPATCHED TASK FINISHED/, 'singular, not TASKS')
+  assert.match(text, /\(1\)/, 'states the count so the butler knows it is one task')
+  assert.match(text, /#a516773c/)
+  assert.match(text, /"✅ <任务>: <结果>"/, 'single-task reply format')
+})
+
+test('different turns alert independently (no cross-turn merging)', () => {
+  // Two turns each completing one brief must produce two distinct alerts.
+  const turnA = formatCompletionAlert({ ...INCIDENT, turn: 4, messageIds: [INCIDENT_IDS[0]] })
+  const turnB = formatCompletionAlert({ ...INCIDENT, turn: 5, messageIds: [INCIDENT_IDS[1]] })
+  assert.notEqual(turnA, turnB, 'turn A and turn B differ')
+  assert.match(turnA, /turn 4/)
+  assert.match(turnB, /turn 5/)
+  assert.match(turnA, /#a516773c/)
+  assert.match(turnB, /#0dc6b849/)
+  // Merging is scoped to one turn, so neither alert mentions the other's id.
+  assert.ok(!turnA.includes('#0dc6b849'), 'turn 4 does not claim turn 5 work')
+  assert.ok(!turnB.includes('#a516773c'), 'turn 5 does not claim turn 4 work')
+})
+
+test('an empty message list never renders a bogus alert', () => {
+  const text = formatCompletionAlert({ ...INCIDENT, messageIds: [] })
+  // The caller must not queue this, but it must not throw or print NaN either.
+  assert.doesNotMatch(text, /NaN|undefined/)
+  assert.match(text, /\(0\)/)
 })
