@@ -11,6 +11,7 @@ import {
   workspaceDeleteProblem, butlerIdentityDecision,
   failureAdvice, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice,
   formatCompletionAlert, shortId,
+  CORE_TOOLS, toolSetHealth, toolSetAlertDue, formatToolSetAlert,
 } from './logic.js'
 
 const MIN = 60000
@@ -523,4 +524,116 @@ test('an empty message list never renders a bogus alert', () => {
   // The caller must not queue this, but it must not throw or print NaN either.
   assert.doesNotMatch(text, /NaN|undefined/)
   assert.match(text, /\(0\)/)
+})
+
+// ---------------------------------------------------------------------------
+// Tool-set health (see .butler/evidence/tool-recovery.md)
+// ---------------------------------------------------------------------------
+
+test('CORE_TOOLS covers the file/shell surface and nothing butler-specific', () => {
+  assert.deepEqual([...CORE_TOOLS].sort(), ['edit', 'glob', 'grep', 'pwsh', 'read', 'write'])
+  // butler_* surviving is the signature of the known degradation, NOT health.
+  assert.ok(!CORE_TOOLS.includes('butler_report'))
+  assert.ok(!CORE_TOOLS.includes('working_directory'))
+})
+
+test('toolSetHealth: a complete set is ok regardless of total size', () => {
+  // Different workspaces mount different MCP servers, so the absolute count
+  // varies; only core coverage decides health.
+  const small = toolSetHealth(['pwsh', 'read', 'write', 'edit', 'glob', 'grep'])
+  assert.equal(small.ok, true)
+  assert.deepEqual(small.missing, [])
+  assert.equal(small.severity, 'none')
+
+  const large = toolSetHealth(['pwsh', 'read', 'write', 'edit', 'glob', 'grep',
+    ...Array.from({ length: 60 }, (_, i) => `mcp__x__t${i}`)])
+  assert.equal(large.ok, true)
+  assert.equal(large.total, 66)
+})
+
+test('toolSetHealth reproduces the real 8ff256ba incident tool set', () => {
+  // Verbatim shape from session-8ff256ba seq=2068 (04:50:51): every dsh-tool-*
+  // gone, butler_* / plan-keeper / MCP / working_directory intact.
+  const incident = [
+    'butler_answer_question', 'butler_archive_session', 'butler_compact', 'butler_delete_workspace',
+    'butler_list_archived', 'butler_models', 'butler_new_session', 'butler_report',
+    'butler_restore_session', 'butler_send', 'butler_set_model', 'butler_set_team',
+    'list_mcp_resource_templates', 'list_mcp_resources', 'load_workspace_dependencies',
+    'mcp__playwright__browser_click', 'mcp__playwright__browser_close', 'mcp__playwright__browser_snapshot',
+    'plan_read', 'plan_write', 'project_plan_read', 'project_plan_update', 'working_directory',
+  ]
+  const health = toolSetHealth(incident)
+  assert.equal(health.ok, false)
+  assert.equal(health.severity, 'critical')
+  assert.deepEqual(health.missing, ['pwsh', 'read', 'write', 'edit', 'glob', 'grep'])
+})
+
+test('toolSetHealth: losing only grep is degraded, losing the CLI surface is critical', () => {
+  const base = ['pwsh', 'read', 'write', 'edit', 'glob', 'grep']
+  const noGrep = toolSetHealth(base.filter(n => n !== 'grep'))
+  assert.equal(noGrep.ok, false)
+  assert.equal(noGrep.severity, 'degraded')
+  assert.deepEqual(noGrep.missing, ['grep'])
+
+  for (const name of ['pwsh', 'read', 'write']) {
+    const health = toolSetHealth(base.filter(n => n !== name))
+    assert.equal(health.severity, 'critical', `${name} must be critical`)
+    assert.deepEqual(health.missing, [name])
+  }
+})
+
+test('toolSetHealth tolerates empty/undefined input without throwing', () => {
+  for (const input of [undefined, null, []]) {
+    const health = toolSetHealth(input)
+    assert.equal(health.ok, false)
+    assert.equal(health.total, 0)
+    assert.equal(health.missing.length, CORE_TOOLS.length)
+  }
+})
+
+test('toolSetAlertDue: one alert per episode, re-armed by recovery', () => {
+  const bad = toolSetHealth(['butler_report', 'working_directory'])
+  const good = toolSetHealth(['pwsh', 'read', 'write', 'edit', 'glob', 'grep'])
+
+  // Healthy sets never alert, whatever the previous state was.
+  assert.equal(toolSetAlertDue(good, 'degraded'), false)
+  assert.equal(toolSetAlertDue(good, 'ok'), false)
+
+  // First degradation alerts; repeats within the same episode stay silent.
+  assert.equal(toolSetAlertDue(bad, 'ok'), true)
+  assert.equal(toolSetAlertDue(bad, undefined), true)
+  assert.equal(toolSetAlertDue(bad, 'degraded'), false)
+
+  // After recovery the next degradation is a NEW episode and alerts again.
+  assert.equal(toolSetAlertDue(good, 'degraded'), false)
+  assert.equal(toolSetAlertDue(bad, 'ok'), true)
+})
+
+test('formatToolSetAlert names the session, the missing tools, and the recovery advice', () => {
+  const health = toolSetHealth(['butler_report', 'working_directory'])
+  const text = formatToolSetAlert({
+    sessionId: 'session-8ff256ba-7fe6-4df1-8491-484d83338c78',
+    missing: health.missing,
+    severity: health.severity,
+    total: health.total,
+    now: Date.UTC(2026, 11, 14, 5, 50, 51),
+  })
+  assert.match(text, /session-8ff256ba-7fe6-4df1-8491-484d83338c78/)
+  assert.match(text, /缺 6 个核心工具/)
+  assert.match(text, /pwsh/)
+  assert.match(text, /read/)
+  assert.match(text, /当前工具数：2/)
+  assert.match(text, /不要新开会话/)
+  assert.match(text, /2026-12-14 05:50:51/)
+  // The first report's advice ("start a new session") must not come back: the
+  // incident self-healed at seq=4963 after three turns in the SAME session.
+  assert.doesNotMatch(text, /请新开会话/)
+})
+
+test('formatToolSetAlert marks a non-fatal degradation distinctly', () => {
+  const text = formatToolSetAlert({
+    sessionId: 's', missing: ['grep'], severity: 'degraded', total: 5, now: 0,
+  })
+  assert.match(text, /非致命/)
+  assert.match(text, /缺 1 个核心工具/)
 })

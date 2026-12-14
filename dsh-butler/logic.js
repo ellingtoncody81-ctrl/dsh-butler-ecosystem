@@ -394,3 +394,78 @@ export function workspaceDeleteProblem({ workspacePath, ownCwd, sessionIds, arch
   }
   return undefined
 }
+
+/**
+ * Core tools whose absence means the session cannot do real work. Deliberately
+ * EXCLUDES butler_* / plan_* / MCP / working_directory: those are registered on
+ * other fibers and survive the failure mode this check detects, so treating
+ * their absence the same way would produce noise (different workspaces mount
+ * different MCP servers, so an absolute tool count is meaningless).
+ */
+export const CORE_TOOLS = Object.freeze(['pwsh', 'read', 'write', 'edit', 'glob', 'grep'])
+
+/**
+ * Diagnose a degraded tool set from the tool names a session currently resolves.
+ *
+ * Background (`.butler/evidence/tool-recovery.md`): while a preset subtree
+ * mounts, rows whose `inject` services are not yet reachable are marked
+ * `pending` and `mountPreset` only throws for `failed` rows, so a session can
+ * briefly resolve a tool set with every `dsh-tool-*` entry missing. It heals by
+ * itself on a later resume, which is why the advice below is "send another
+ * message", NOT "start a new session".
+ *
+ * @param names - tool names the session resolves right now (any order, may repeat).
+ * @returns `ok` when every core tool is present; otherwise the missing core
+ *   tools plus the severity and the operation advice.
+ */
+export function toolSetHealth(names) {
+  const present = new Set(names || [])
+  const missing = CORE_TOOLS.filter(name => !present.has(name))
+  if (missing.length === 0) {
+    return { ok: true, missing: [], severity: 'none', total: present.size }
+  }
+  // Losing a CLI is what breaks real work first, but ANY missing core tool is
+  // the same defect; the split only tunes the wording.
+  const critical = missing.includes('pwsh') || missing.includes('read') || missing.includes('write')
+  return {
+    ok: false,
+    missing,
+    severity: critical ? 'critical' : 'degraded',
+    total: present.size,
+  }
+}
+
+/**
+ * Whether a degraded tool set is worth telling the user about NOW.
+ *
+ * One alert per episode: the condition persists across several turns by design
+ * (it heals on a later resume), so alerting every turn would be noise. A new
+ * episode is only reported after the set was observed healthy again, which is
+ * exactly what `previouslyDegraded` tracks.
+ * @param health - result of {@link toolSetHealth}.
+ * @param previous - the last 'degraded'/'ok' state recorded for this session.
+ * @returns true on the healthy→degraded edge only.
+ */
+export function toolSetAlertDue(health, previous) {
+  if (health?.ok !== false) return false
+  return previous !== 'degraded'
+}
+
+/** Render the tool-set degradation alert the butler relays to the user. */
+export function formatToolSetAlert({ sessionId, missing, severity, total, now }) {
+  const what = missing.join(', ')
+  const when = new Date(now || Date.now()).toISOString().replace('T', ' ').slice(0, 19)
+  const headline = severity === 'critical'
+    ? `会话工具集降级 — 缺 ${missing.length} 个核心工具`
+    : `会话工具集降级 — 缺 ${missing.length} 个核心工具（非致命）`
+  return `[butler 工具集健康告警] ${headline}`
+    + `\n会话：${sessionId}`
+    + `\n当前工具数：${total}`
+    + `\n缺失：${what}`
+    + `\n时间：${when}Z`
+    + '\n原因：预设插件树挂载时部分插件仍在等待 Host 服务，被标为 pending 而未就绪'
+    + '\n（DSH 已知行为，非损坏，通常 1-3 轮内自愈）'
+    + '\n建议：**直接在该会话再发一条消息**，不要新开会话——'
+    + '下一个 turn 会重新挂载预设树，核心工具通常恢复。'
+    + '若连续 3 轮仍缺，再考虑新开会话。'
+}
