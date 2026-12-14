@@ -18,7 +18,7 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta } from './logic.js'
+import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -31,6 +31,12 @@ export const Config = z.object({
   deliveryIntervalMs: z.number().min(250).default(3000),
   /** Minutes a running session may go without completing a turn before a stall alert. */
   stallMinutes: z.number().min(1).default(15),
+  /**
+   * Milliseconds a model request may run WITHOUT producing any token before a
+   * stuck alert. The host retries up to 5 times over ~60s, so 90s proves it
+   * could not recover on its own.
+   */
+  firstTokenTimeoutMs: z.number().min(1000).default(90000),
 })
 
 const MAX_BRIEF = 8000
@@ -69,6 +75,10 @@ const healthRecordSchema = zod.object({
   lastStatus: zod.enum(['idle', 'running']).optional(),
   lastSeen: zod.number(),
   stallAlerted: zod.boolean(),
+  /** Last route seen for this session, so a failure can be attributed to provider/model. */
+  lastRoute: zod.string().optional(),
+  /** When the last model-failure alert fired, so recovery can be reported once. */
+  alertedAt: zod.number().optional(),
 })
 
 const registrySchema = zod.object({
@@ -268,12 +278,6 @@ export async function apply(ctx, config) {
     }).catch((error) => {
       ctx.logger.warn('butler: failed to queue alert: %o', error)
     })
-  }
-  const queueAlert = (agent, entry) => {
-    queueToButler(agent.session.id,
-      `Session ${agent.session.id} (workspace ${cwdOf(agent.session) || 'unknown'}) hit `
-      + `${entry.consecutiveErrors} consecutive model-request failures. Last error: ${entry.lastError}. `
-      + 'Call butler_report, tell the user, and consider a corrective brief via butler_send.')
   }
 
   ctx.effect(() => {
@@ -1382,6 +1386,11 @@ export async function apply(ctx, config) {
     return undefined
   }))
 
+  // In-flight model requests, keyed by session id. Set on an assistant-stream
+  // `start` frame (published BEFORE the first chunk) and cleared on any chunk
+  // or at turn end. A request that produced a chunk is SLOW, never stuck.
+  const inflight = new Map()
+
   // Health sentinel: observe only; the request-error waterfall decision stays
   // with its owner. Every mutation persists so restarts keep the baseline.
   ctx.effect(() => {
@@ -1392,9 +1401,56 @@ export async function apply(ctx, config) {
       entry.lastError = `${payload.failure.code}: ${payload.failure.message}`.slice(0, 300)
       entry.lastErrorAt = Date.now()
       entry.lastSeen = Date.now()
+      // Attribute the failure to the route actually used for THIS request.
+      const route = entry.lastRoute || formatRoute(payload.agent.options)
       persistHealth(payload.agent.session.id)
-      if (entry.consecutiveErrors === config.errorAlertThreshold) queueAlert(payload.agent, entry)
+      // The host already retried (5 attempts, ~60s); reaching the threshold
+      // means it is about to give up, so this one is worth the user's time.
+      if (entry.consecutiveErrors === config.errorAlertThreshold) {
+        entry.alertedAt = entry.lastErrorAt
+        persistHealth(payload.agent.session.id)
+        queueToButler(payload.agent.session.id, formatFailureAlert({
+          sessionId: payload.agent.session.id,
+          code: payload.failure.code,
+          status: payload.failure.status,
+          message: payload.failure.message,
+          requestId: payload.failure.requestId,
+          route,
+          consecutiveErrors: entry.consecutiveErrors,
+          now: entry.lastErrorAt,
+        }) + `\n工作区：${cwdOf(payload.agent.session) || 'unknown'}`
+          + '\n（这是自动告警。请转告用户，不要自行中断该会话。）')
+      }
       return next()
+    }))
+    // Live token flow: `start` opens the window, any `chunk` proves liveness.
+    offs.push(ctx.on('agent/assistant-stream', (payload) => {
+      const sessionId = payload.agent.session.id
+      const frame = payload.frame
+      if (frame.type === 'start') {
+        // One stuck alert per TURN, not per attempt: the host retries a failed
+        // request up to 5 times and each retry opens a fresh `start` window, so
+        // a per-attempt flag would let one bad turn alert five times.
+        const previous = inflight.get(sessionId)
+        const alertedThisTurn = previous !== undefined && previous.turn === frame.turn && previous.alerted
+        inflight.set(sessionId, {
+          startedAt: Date.now(), alerted: Boolean(alertedThisTurn), chunked: false, turn: frame.turn, step: frame.step,
+        })
+        return
+      }
+      if (frame.type === 'chunk') {
+        const current = inflight.get(sessionId)
+        if (current) current.chunked = true
+        // A token arrived: any earlier failure episode has recovered.
+        const entry = health.get(sessionId)
+        if (entry && entry.alertedAt) {
+          queueToButler(sessionId, formatRecoveryNotice({ sessionId, kind: entry.lastError, since: entry.alertedAt }))
+          entry.alertedAt = undefined
+          persistHealth(sessionId)
+        }
+        return
+      }
+      if (frame.type === 'end') inflight.delete(sessionId)
     }))
     offs.push(ctx.on('agent/error', (payload) => {
       const entry = healthOf(payload.agent.session.id)
@@ -1402,6 +1458,16 @@ export async function apply(ctx, config) {
       entry.lastErrorAt = Date.now()
       entry.lastSeen = Date.now()
       persistHealth(payload.agent.session.id)
+    }))
+    offs.push(ctx.on('agent/pre-step', (payload, next) => {
+      // Record the route this step will use, so a later failure can name it.
+      const entry = healthOf(payload.agent.session.id)
+      const route = formatRoute(payload.modelSelection)
+      if (route) {
+        entry.lastRoute = route
+        persistHealth(payload.agent.session.id)
+      }
+      return next()
     }))
     offs.push(ctx.on('agent/status', (payload) => {
       // A turn starts when a session goes idle→running: observeStatus resets
@@ -1412,26 +1478,34 @@ export async function apply(ctx, config) {
     }))
     offs.push(ctx.on('agent/turn-stopping', (payload) => {
       // Turn end promotes the session to idle explicitly (see observeTurnStopping).
+      inflight.delete(payload.agent.session.id)
       health.set(payload.agent.session.id, observeTurnStopping(healthOf(payload.agent.session.id), Date.now()))
       persistHealth(payload.agent.session.id)
       // A dispatched session finished a turn: wake the butler so it can report
-      // to the user proactively instead of waiting to be asked. EVERY brief
-      // still queued for this target is reported, not just the newest one.
+      // to the user proactively instead of waiting to be asked. ALL briefs this
+      // turn consumed are reported in ONE alert: briefs sent while the target
+      // was already running are steered into the SAME turn, so one turn end
+      // completes them together. Emitting one alert per brief produced a burst
+      // of near-identical notifications (the 12:39 four-alert incident), each
+      // carrying the original brief text. Ids replace that text; detail lives
+      // in the outbox. Different turns still alert independently.
       const targetId = payload.agent.session.id
       const pendingKeys = watchKeysOf(targetId)
       if (pendingKeys.length > 0) {
+        const messageIds = []
         for (const key of pendingKeys) {
-          const watch = watches.get(key)
-          if (!watch) continue
+          if (!watches.get(key)) continue
+          messageIds.push(key)
           void disarmWatch(key)
-          queueToButler(targetId,
-            `DISPATCHED TASK FINISHED — report this to the user now, as your first output. `
-            + `Session ${targetId} `
-            + `(workspace ${cwdOf(payload.agent.session) || 'unknown'}) finished turn ${payload.turn} `
-            + `after your brief "${truncate(watch.brief, 120)}". `
-            + 'Check the result, then open your reply with one line: "✅ <task>: <outcome>" (or "⚠️ <task>: <what is missing>"). '
-            + 'Do not answer an unrelated question instead, and do not wait to be asked. '
-            + 'Verify by reading .butler/evidence/*.md, session-search, or the raw session log — never a turn outline preview.')
+        }
+        if (messageIds.length > 0) {
+          queueToButler(targetId, formatCompletionAlert({
+            targetSessionId: targetId,
+            turn: payload.turn,
+            workspace: cwdOf(payload.agent.session) || 'unknown',
+            messageIds,
+            now: Date.now(),
+          }))
         }
       }
     }))
@@ -1527,6 +1601,25 @@ export async function apply(ctx, config) {
           current.status === 'delivering' ? { ...current, status: 'pending' } : current
         )).catch(updateError => ctx.logger.warn('butler: could not requeue %s: %o', key, updateError))
       }
+    }
+
+    // Stuck request scan: a model request that opened (assistant-stream `start`)
+    // and still has produced NO token beyond the threshold. Any chunk clears the
+    // window, so a long thinking phase can never be mistaken for a hang. One
+    // alert per request; the flag is cleared when the request ends.
+    for (const [sessionId, stuck] of inflight) {
+      if (!firstTokenStuckDue(stuck, now, config.firstTokenTimeoutMs)) continue
+      if (!domain.global.get().butlerSessionId) break
+      stuck.alerted = true
+      const agent = ctx.agents.get(sessionId)
+      queueToButler(sessionId, formatStuckAlert({
+        sessionId,
+        route: health.get(sessionId)?.lastRoute || (agent ? formatRoute(agent.options) : ''),
+        turn: stuck.turn,
+        step: stuck.step,
+        startedAt: stuck.startedAt,
+        now,
+      }) + (agent ? `\n工作区：${cwdOf(agent.session) || 'unknown'}` : ''))
     }
 
     // Stall REMINDER (not an order): a running session whose CURRENT turn has
