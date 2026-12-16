@@ -8,8 +8,8 @@ import {
   STATUSES, MAX_STEPS, PROMPT_CHAR_BUDGET, CREATION_CLAIM_TTL_MS, MIN_EVIDENCE, MAX_EVIDENCE,
   countSteps, nextStep, workspaceKey, toPlan,
   applyProjectWrite, applyProjectUpdate, ownerMatches, claimCreation, evidenceProblem,
-  planValue, projectValue,
-  renderFullPlan, renderProjectFull, renderPlanForPrompt, renderProjectForPrompt,
+  projectValue,
+  renderProjectFull, renderProjectForPrompt,
 } from './logic.js'
 
 // Fixture helper: completed steps must carry evidence (the gate is real), so
@@ -124,17 +124,6 @@ test('countSteps and nextStep', () => {
   assert.equal(nextStep([step('a', 'completed')]), undefined)
 })
 
-test('renderPlanForPrompt: empty, tombstone, guidance', () => {
-  assert.equal(renderPlanForPrompt(null), '')
-  const done = { goal: 'g', steps: [step('a', 'completed')], updatedAt: 0 }
-  const tomb = renderPlanForPrompt(done)
-  assert.match(tomb, /Previous plan completed \(1\/1 steps\)/)
-  assert.doesNotMatch(tomb, /Continue from the next step/)
-  const active = renderPlanForPrompt({ goal: 'g', steps: [step('a', 'in_progress', { notes: 'decision X' })], updatedAt: 0 })
-  assert.match(active, /decision X/)
-  assert.match(active, /Do not redo completed steps/)
-})
-
 test('renderProjectForPrompt: tombstone and tried routes for next step', () => {
   const done = applyProjectWrite(null, writeArgs([step('a', 'completed')]), 'ws', 'lead')
   assert.match(renderProjectForPrompt(done), /Previous project plan completed/)
@@ -185,16 +174,15 @@ test('renderProjectFull shows lead, revision, notes and tried; truncation marks 
   assert.match(small, /tried: ttt/)
 })
 
-test('planValue and projectValue expose counts and next', () => {
-  const plan = toPlan({ goal: 'g', steps: [step('a', 'completed'), step('b')] })
-  const v = planValue(plan)
-  assert.deepEqual(v.counts, { pending: 1, inProgress: 0, completed: 1 })
-  assert.equal(v.next.id, 'b')
-  const rec = applyProjectWrite(null, writeArgs([step('a', 'completed')]), 'ws', 'lead')
+test('projectValue exposes counts, next, revision and lead', () => {
+  const rec = applyProjectWrite(null, writeArgs([step('a', 'completed'), step('b')]), 'ws', 'lead')
   const pv = projectValue(rec)
+  assert.deepEqual(pv.counts, { pending: 1, inProgress: 0, completed: 1 })
+  assert.equal(pv.next.id, 'b')
   assert.equal(pv.revision, 1)
   assert.equal(pv.leadSessionId, 'lead')
-  assert.equal('next' in pv, false)
+  const done = applyProjectWrite(null, writeArgs([step('a', 'completed')]), 'ws', 'lead')
+  assert.equal('next' in projectValue(done), false)
 })
 
 test('STATUSES is the shared enum', () => {
@@ -319,14 +307,4 @@ test('critical lines survive tail truncation (next step, tried, guidance before 
   const nextIdx = text.indexOf('Next step:')
   const stepsIdx = text.indexOf('Steps:')
   assert.ok(nextIdx >= 0 && stepsIdx > nextIdx, 'next step must precede the step list')
-})
-
-test('session prompt also places progress and next step before the step list', () => {
-  const steps = Array.from({ length: MAX_STEPS }, (_, i) => step(`s${i}`, 'pending', { title: 'y'.repeat(140) }))
-  const plan = toPlan({ goal: 'g', steps })
-  const text = renderPlanForPrompt(plan)
-  const nextIdx = text.indexOf('Next step:')
-  const stepsIdx = text.indexOf('Steps:')
-  assert.ok(nextIdx >= 0 && stepsIdx > nextIdx)
-  assert.match(text, /Do not redo completed steps/)
 })

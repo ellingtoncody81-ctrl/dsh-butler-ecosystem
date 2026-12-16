@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "计划守护",
-    "description": "跨压缩的计划备忘录：plan_write/plan_read 管理会话计划，project_plan_write/read/update 管理工作区共享项目计划，/keep 命令族提供入口（read 变体只读，其余为执行型，返回文本明示）。计划持久落盘并在每个模型步骤前重新注入系统提示词，压缩后模型仍能看到目标、已完成步骤、下一步与已尝试但失败的路线（tried），降低重复劳动概率。项目计划整表写与按步更新均带修订号 CAS，过期写入被拒绝；整表写由工具管线 guard 强制限定为项目 lead 会话或登记管家；有 owner 的步骤仅其 owner/lead/管家可改（硬校验），无主步骤可认领。**把步骤标为 completed 必须附 evidence（命令+结果、文件路径或测试结果，12-2000 字符），裸声明被拒绝** —— 但 evidence 是调用方自述的验证记录，插件只校验形式不复核内容，真正核验仍由 lead/管家负责。较旧已完成步骤在注入中折叠为计数行（可配），关键行（进度/下一步/tried）前置防截断。注意：进度为智能体自报，插件不验证完成真实性，核验证据是 lead/管家职责。配置入口：插件管理页本插件条目或 profile 的 cordis.patch.yml 中 plan-keeper 行（injectPrompt/injectProjectPrompt/promptCompletedLimit）。随包 node:test 测试可独立复跑。停用移除工具与注入；磁盘记录保留。"
+    "description": "跨压缩的工作区项目计划备忘录（只保留项目计划层）：project_plan_write/read/update 管理工作区共享项目计划，/keep 命令族提供入口（read 变体只读，其余为执行型，返回文本明示）。会话级 plan_write/plan_read 已移除，旧记录不再读写。项目计划持久落盘并在每个模型步骤前重新注入系统提示词，压缩后仍能看到目标、已完成步骤、下一步与已尝试但失败的路线（tried）。整表写与按步更新带修订号 CAS，过期写入被拒绝；整表写由工具管线 guard 限定为项目 lead 会话或登记管家；有 owner 的步骤仅其 owner/lead/管家可改，无主步骤可认领。标为 completed 必须附 evidence（12-2000 字符），但 evidence 是调用方自述记录，插件只校验形式不复核内容。较旧已完成步骤折叠为计数行（可配），关键行前置防截断。配置入口：插件管理页或 profile 的 cordis.patch.yml（injectProjectPrompt/promptCompletedLimit；injectPrompt 为兼容旧配置的废弃无操作项）。随包 node:test 可独立复跑。停用移除工具/命令/注入；磁盘记录保留。"
   }
 }

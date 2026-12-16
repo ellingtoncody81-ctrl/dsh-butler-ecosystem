@@ -1,5 +1,3 @@
 - insert:
     - id: plan-keeper
       name: '@local/plan-keeper'
-      config:
-        injectPrompt: true

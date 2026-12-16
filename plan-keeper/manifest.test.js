@@ -78,3 +78,18 @@ test('README documents read-only vs execution commands and honest limits', () =>
   assert.match(readme, /\/keep project read/)
   assert.match(readme, /expectedRevision/)
 })
+
+test('only the workspace project-plan layer is exposed (session plans removed)', () => {
+  const index = read('index.js')
+  for (const tool of ['project_plan_write', 'project_plan_read', 'project_plan_update']) {
+    assert.match(index, new RegExp(`name: '${tool}'`), `tool ${tool} present`)
+  }
+  assert.doesNotMatch(index, /name: 'plan_write'/)
+  assert.doesNotMatch(index, /name: 'plan_read'/)
+  assert.doesNotMatch(index, /name: 'plan-keeper:plan'/)
+  assert.doesNotMatch(index, /renderPlanForPrompt|renderFullPlan|planValue\(/)
+  const logic = read('logic.js')
+  assert.doesNotMatch(logic, /export function renderPlanForPrompt/)
+  assert.doesNotMatch(logic, /export function planValue/)
+  assert.doesNotMatch(logic, /export function renderFullPlan/)
+})

@@ -1,14 +1,16 @@
 /**
- * Plan Keeper — persistent session and workspace-project plans that survive
- * context compaction, with enforced write authority and CAS concurrency.
+ * Plan Keeper — persistent workspace project plans that survive context
+ * compaction, with enforced write authority and CAS concurrency.
  *
- * Session plans (plan_write/plan_read) are per session. Project plans
- * (project_plan_write/read/update) are shared by every session in the same
- * workspace: whole-list writes are CAS-guarded and restricted by a monotonic
- * tool guard to the project lead session or the registered butler; step
- * updates are CAS per revision. Both layers re-render into the system prompt
- * before every model step. Pure rules live in logic.js and are covered by the
- * shipped node:test suite.
+ * Project plans (project_plan_write/read/update) are shared by every session
+ * in the same workspace: whole-list writes are CAS-guarded and restricted by a
+ * monotonic tool guard to the project lead session or the registered butler;
+ * step updates are CAS per revision. The plan re-renders into the system
+ * prompt before every model step. Pure rules live in logic.js and are covered
+ * by the shipped node:test suite.
+ *
+ * Session plans (plan_write/plan_read) were removed; legacy records in the
+ * `plans` table are left untouched and are never read or written.
  *
  * Named exports preserve loader injection metadata (no default export).
  * @module @local/plan-keeper
@@ -21,9 +23,9 @@ import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
 import {
   STATUSES, MAX_STEPS, PROMPT_COMPLETED_LIMIT,
-  workspaceKey, toPlan, applyProjectWrite, applyProjectUpdate, ownerMatches, claimCreation,
-  planOutputProperties, projectOutputProperties, planValue, projectValue,
-  renderFullPlan, renderProjectFull, renderPlanForPrompt, renderProjectForPrompt,
+  workspaceKey, applyProjectWrite, applyProjectUpdate, ownerMatches, claimCreation,
+  projectOutputProperties, projectValue,
+  renderProjectFull, renderProjectForPrompt,
 } from './logic.js'
 
 export const name = 'plan-keeper'
@@ -31,14 +33,15 @@ export const inject = ['tools', 'systemPrompt', 'storageDomain', 'agents', 'work
 
 /** Plugin configuration. */
 export const Config = z.object({
-  /** Re-inject the saved session plan into the system prompt before every model step. */
-  injectPrompt: z.boolean().default(true),
+  /** Deprecated no-op kept so older saved profiles still validate (session plans were removed). */
+  injectPrompt: z.boolean().default(false),
   /** Re-inject the workspace's shared project plan into the system prompt before every model step. */
   injectProjectPrompt: z.boolean().default(true),
   /** Newest completed project steps kept expanded in the prompt; older ones collapse to a counted marker. */
   promptCompletedLimit: z.number().min(0).default(PROMPT_COMPLETED_LIMIT),
 })
 
+/** Legacy session-plan shape: the table is kept so old records stay readable on disk. */
 const stepRecordSchema = zod.object({
   id: zod.string(),
   title: zod.string(),
@@ -93,32 +96,6 @@ const planDomain = defineDomain({
   },
 })
 
-/**
- * Model-facing plan_write description for one activation. The visibility
- * clause follows injectPrompt; the differentiation clause separates this
- * durable plan from the per-turn todo list.
- */
-function describeWrite(injectPrompt) {
-  const head = 'Save the COMPLETE step plan for this session, replacing any previous plan. '
-    + 'Unlike the per-turn todo list, this plan persists across turns, restarts, and context '
-    + 'compaction — maintain it for any work long enough to be compacted. Write the goal and one '
-    + 'step per concrete unit of work before starting, then resend the whole plan with updated '
-    + 'statuses as you progress. When implementation of an approved plan begins, save that plan '
-    + 'here first; the todo list may mirror it per turn. '
-  const visibility = injectPrompt
-    ? 'The plan is re-injected into your system prompt before every step: after compaction, trust '
-      + 'it over recalled history and never redo completed steps. '
-    : 'The plan is stored durably but NOT shown automatically: after compaction or when unsure '
-      + 'what was done, call plan_read before continuing. '
-  const tail = 'Record decisions and intermediate results in step `notes` so a later step '
-    + '(or a post-compaction continuation) can pick up exactly where you left off.'
-  return head + visibility + tail
-}
-
-const READ_DESCRIPTION = 'Read this session\'s saved plan with untruncated step notes. '
-  + 'Use it after context compaction or whenever you need the recorded decisions and intermediate '
-  + 'results before continuing work. Pass stepId to read one step\'s full record instead of the whole plan.'
-
 const PROJECT_WRITE_DESCRIPTION = 'Create or replace the SHARED project plan for this workspace (the current working directory). '
   + 'Restricted to the project lead session (the creator) and the registered butler; other sessions are denied '
   + 'and must use project_plan_update for their steps. Compare-and-set: pass the current revision as '
@@ -149,7 +126,6 @@ const PROJECT_UPDATE_DESCRIPTION = 'Compare-and-set update of ONE step in the sh
 export async function apply(ctx, config) {
   const domain = await ctx.storageDomain.open(planDomain)
   ctx.effect(() => () => domain.close())
-  const plans = domain.table('plans')
   const projectPlans = domain.table('project_plans')
   const creations = domain.table('creations')
   // Bootstrap the single claims record once per activation (never per call:
@@ -161,116 +137,6 @@ export async function apply(ctx, config) {
   const cwdOf = (session) => ctx.workingDirectory.get(session)
 
   ctx.effect(() => {
-    const offWrite = ctx.tools.register(defineTool({
-      name: 'plan_write',
-      description: describeWrite(config.injectPrompt),
-      parameters: {
-        goal: {
-          type: 'string',
-          required: true,
-          description: 'What the whole plan achieves — one or two sentences.',
-        },
-        steps: {
-          type: 'array',
-          required: true,
-          description: `The COMPLETE ordered step list (1-${MAX_STEPS} items), replacing any previous list.`,
-          items: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              id: {
-                type: 'string',
-                required: true,
-                description: 'Short stable step id, unique within the plan (e.g. "s1", "api-design"). Keep ids unchanged across updates.',
-              },
-              title: {
-                type: 'string',
-                required: true,
-                description: 'What the step does — a short imperative line.',
-              },
-              status: {
-                type: 'string',
-                required: true,
-                enum: [...STATUSES],
-                description: 'pending (not started) | in_progress (being worked on now) | completed (done and verified).',
-              },
-              notes: {
-                type: 'string',
-                description: 'Decisions made, files touched, intermediate results, and anything a continuation needs. Optional; shown truncated in the prompt, in full via plan_read.',
-              },
-            },
-          },
-        },
-      },
-      output: {
-        schema: { type: 'object', additionalProperties: false, properties: planOutputProperties },
-        render: (_args, value) => [{
-          type: 'text',
-          text: `Plan saved: ${value.steps.length} steps (${value.counts.pending} pending, `
-            + `${value.counts.inProgress} in progress, ${value.counts.completed} completed). `
-            + (value.next ? `Next: ${value.next.id} — ${value.next.title}` : 'All steps completed.'),
-        }],
-      },
-      isConcurrencySafe: () => false,
-      async execute(args, exec) {
-        if (!exec.agent) throw new Error('plan_write requires an owning agent session')
-        const plan = toPlan(args)
-        await plans.put(exec.agent.session.id, plan)
-        return planValue(plan)
-      },
-    }))
-    const offRead = ctx.tools.register(defineTool({
-      name: 'plan_read',
-      description: READ_DESCRIPTION,
-      parameters: {
-        stepId: {
-          type: 'string',
-          description: 'Return only this step\'s full record (including untruncated notes) instead of the whole plan. Use an id from the saved plan.',
-        },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            exists: { type: 'boolean', required: true },
-            plan: { type: 'object', additionalProperties: false, properties: planOutputProperties },
-            step: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                id: { type: 'string', required: true },
-                title: { type: 'string', required: true },
-                status: { type: 'string', required: true, enum: [...STATUSES] },
-                notes: { type: 'string' },
-              },
-            },
-          },
-        },
-        render: (_args, value) => [{
-          type: 'text',
-          text: !value.exists
-            ? 'No plan saved for this session yet. Use plan_write to create one before multi-step work.'
-            : value.step
-              ? `- [${value.step.status}] ${value.step.id}: ${value.step.title}`
-                + (value.step.notes ? `\n  notes: ${value.step.notes}` : '')
-              : renderFullPlan(value.plan),
-        }],
-      },
-      isConcurrencySafe: () => true,
-      async execute(args, exec) {
-        if (!exec.agent) throw new Error('plan_read requires an owning agent session')
-        const plan = plans.get(exec.agent.session.id)
-        if (!plan) return { exists: false }
-        if (args.stepId !== undefined) {
-          const id = args.stepId.trim()
-          const step = plan.steps.find(candidate => candidate.id === id)
-          if (!step) throw new Error(`unknown step id ${JSON.stringify(id)}; call plan_read without stepId to list the plan`)
-          return { exists: true, step }
-        }
-        return { exists: true, plan: planValue(plan) }
-      },
-    }))
     const offProjectWrite = ctx.tools.register(defineTool({
       name: 'project_plan_write',
       description: PROJECT_WRITE_DESCRIPTION,
@@ -443,8 +309,6 @@ export async function apply(ctx, config) {
       },
     }))
     return () => {
-      offWrite()
-      offRead()
       offProjectWrite()
       offProjectRead()
       offProjectUpdate()
@@ -521,96 +385,61 @@ export async function apply(ctx, config) {
     return undefined
   }))
 
-  // Human-facing /keep command. Action variants submit execution instructions;
-  // read variants only ask for a read-back. Result text names which happened.
+  // Human-facing /keep command (workspace project plan only; session plans
+  // were removed). Read variants only ask for a read-back; the project check
+  // dispatches work.
   ctx.inject(['commands'], (commandCtx) => {
     commandCtx.commands.register({
       definitionId: '@local/plan-keeper',
       name: 'keep',
-      description: 'Create, continue, or read the persistent plan (action variants dispatch work; read variants only read)',
-      input: { hint: '[read|project|project read|task]' },
+      description: 'Read the shared workspace project plan, or dispatch a project-plan check',
+      input: { hint: '[read|project|project read]' },
       handler: ({ agent, rawInput }) => {
         const input = rawInput.trim()
-        if (input === 'project' || input === 'project read') {
-          const readOnly = input === 'project read'
-          const text = readOnly
-            ? 'Call project_plan_read and show me the full shared project plan for this workspace, including its revision, lead, owners, and step notes. Read only — do not execute or change anything.'
-            : 'Project-plan check: call project_plan_read first. If a shared project plan exists for this workspace, '
-              + 'continue from its next uncompleted step without redoing completed work or retrying recorded failed approaches. '
-              + 'Otherwise the lead creates it with project_plan_write (expectedRevision 0, goal + ordered steps with owner labels), '
-              + 'then proceed. Keep your step statuses, notes, and tried routes updated via project_plan_update as you work.'
-          agent.steer(createUserMessage({
-            content: [{ type: 'text', text }],
-            source: { kind: 'user' },
-          }))
+        if (input !== '' && input !== 'project' && input !== 'read' && input !== 'project read') {
           return {
-            kind: 'success',
-            text: readOnly
-              ? 'Read-only request sent: the agent will show the project plan without executing.'
-              : 'EXECUTION instruction sent: the agent will continue/create the project plan and proceed with work.',
+            kind: 'error',
+            text: 'plan-keeper manages only the workspace project plan now (session plans were removed); use /keep read, /keep project, or /keep project read.',
           }
         }
-        if (input === 'read') {
-          agent.steer(createUserMessage({
-            content: [{ type: 'text', text: 'Call plan_read and show me the full saved plan for this session, including step notes. Read only — do not execute or change anything.' }],
-            source: { kind: 'user' },
-          }))
-          return { kind: 'success', text: 'Read-only request sent: the agent will show the plan without executing.' }
-        }
-        const text = input === ''
-          ? 'Persistent-plan check: if this session already has a saved plan, call plan_read and continue '
-            + 'from its next step without redoing completed steps. Otherwise save the current work as a plan '
-            + 'with plan_write (goal + ordered steps), then proceed. Keep statuses and notes updated as you work.'
-          : `${input}\n\nBefore starting, save a persistent plan for this task with plan_write `
-            + '(goal + ordered steps); update statuses and record key decisions in notes as you progress.'
+        const readOnly = input === 'read' || input === 'project read'
+        const text = readOnly
+          ? 'Call project_plan_read and show me the full shared project plan for this workspace, including its revision, lead, owners, and step notes. Read only — do not execute or change anything.'
+          : 'Project-plan check: call project_plan_read first. If a shared project plan exists for this workspace, '
+            + 'continue from its next uncompleted step without redoing completed work or retrying recorded failed approaches. '
+            + 'Otherwise the lead creates it with project_plan_write (expectedRevision 0, goal + ordered steps with owner labels), '
+            + 'then proceed. Keep your step statuses, notes, and tried routes updated via project_plan_update as you work.'
         agent.steer(createUserMessage({
           content: [{ type: 'text', text }],
           source: { kind: 'user' },
         }))
         return {
           kind: 'success',
-          text: input === ''
-            ? 'EXECUTION instruction sent: the agent will continue/create the plan and proceed with work.'
-            : 'EXECUTION instruction sent: task submitted with a plan-first instruction.',
+          text: readOnly
+            ? 'Read-only request sent: the agent will show the project plan without executing.'
+            : 'EXECUTION instruction sent: the agent will continue/create the project plan and proceed with work.',
         }
       },
     })
   })
 
-  if (!config.injectPrompt && !config.injectProjectPrompt) return
+  if (!config.injectProjectPrompt) return
 
-  // One prompt section per agent per enabled layer, owned by the agent's
-  // context so disposal unwinds it; the plugin keeps each disposer too.
+  // One project-plan prompt section per agent, owned by the agent's context so
+  // disposal unwinds it; the plugin keeps each disposer too.
   ctx.effect(() => {
     const disposers = new Map()
     const registerFor = (agent) => {
       if (disposers.has(agent)) return
-      const sessionId = agent.session.id
-      const disposer = agent.ctx.effect(() => {
-        const offs = []
-        if (config.injectPrompt) {
-          offs.push(agent.ctx.systemPrompt.section({
-            name: 'plan-keeper:plan',
-            order: 9500,
-            interpolate: false,
-            text: () => renderPlanForPrompt(plans.get(sessionId)),
-          }))
-        }
-        if (config.injectProjectPrompt) {
-          offs.push(agent.ctx.systemPrompt.section({
-            name: 'plan-keeper:project',
-            order: 9400,
-            interpolate: false,
-            text: () => renderProjectForPrompt(
-              projectPlans.get(workspaceKey(cwdOf(agent.session))),
-              config.promptCompletedLimit,
-            ),
-          }))
-        }
-        return () => {
-          for (const off of offs) off()
-        }
-      })
+      const disposer = agent.ctx.effect(() => agent.ctx.systemPrompt.section({
+        name: 'plan-keeper:project',
+        order: 9400,
+        interpolate: false,
+        text: () => renderProjectForPrompt(
+          projectPlans.get(workspaceKey(cwdOf(agent.session))),
+          config.promptCompletedLimit,
+        ),
+      }))
       disposers.set(agent, disposer)
     }
     const offCreated = ctx.on('agent/created', ({ agent }) => {

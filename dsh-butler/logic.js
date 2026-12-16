@@ -18,11 +18,11 @@ export const TOOL_CONVENTIONS_SECTION = Object.freeze({
     '- 读本地文件用 read / glob / grep；写用 write / edit；命令用 pwsh',
     '- 看本地成果（SVG/PNG/HTML）用系统默认程序打开，不要起浏览器自动化',
     "- browser_run_code_unsafe 无 node 动态 import，import('node:fs') 必失败",
-    '- 插件重载只能靠用户重启 DSH，不要调 `plugin_manager`',
+    '- 插件重载交给用户（Plugins 页面或重启），不要调 `plugin_manager`',
     '## 会话文件约定',
-    '每个会话只维护一个文件：`.butler/sessions/<session-id前8位>/handover.md`',
+    '每个会话只维护一个文件：`.butler/sessions/<session-id前8位>/handover.md`（用 read/write/edit 维护；只写自己的，接手旧工作先读旧文件，状态写回自己）。',
     '- `handover.md` —— 交接：目标/当前状态/决策/待办/坑与失败尝试/证据',
-    '- 计划不要写进 md：用 plan-keeper 的 `plan_write`（会话级）或 `project_plan_*`（工作区级）',
+    '- 计划不要写进 md：用 plan-keeper 的 `project_plan_*`（工作区级）',
     '不要在工作区根目录或 `.butler/evidence/` 新建散装 md；证据写进 handover.md 的「证据」段。',
   ].join('\n'),
 })
@@ -222,6 +222,43 @@ export function formatSessionReferenceError(result, options = {}) {
   return `cannot resolve session "${result.input ?? ''}"`
 }
 
+/**
+ * Check whether switching a subagent's model would leave it unresumable.
+ *
+ * A subagent's cold resume uses its durable `subagent/descriptor` route
+ * (manager.restoreTarget -> materialize), while its explicit child-route
+ * authorization is the first `subagent/model-selection-policy` event
+ * (`allowedModels`). That projection is first-wins, so appending a later policy
+ * event cannot repair it; the descriptor is likewise first-wins. Therefore the
+ * only safe plugin-side fix is to refuse a switch that targets a route outside
+ * allowedModels, or a session whose descriptor route is already outside it.
+ * @param {object} input - classification and routes.
+ * @param {boolean} input.isSubagent - whether the target session is a subagent.
+ * @param {Array<{provider:string,model:string}>|null|undefined} input.policy - allowedModels.
+ * @param {{provider:string,model:string}} input.route - requested route.
+ * @param {{provider:string,model:string}|undefined} input.descriptorRoute - descriptor route.
+ * @returns {string|undefined} refusal reason, or undefined when the switch is safe.
+ */
+export function subagentModelSwitchProblem({ isSubagent, policy, route, descriptorRoute }) {
+  if (isSubagent !== true) return undefined
+  if (!Array.isArray(policy)) return undefined
+  const has = (candidate) => candidate && policy.some(entry =>
+    entry?.provider === candidate.provider && entry?.model === candidate.model)
+  const list = policy.map(entry => `${entry?.provider}/${entry?.model}`).join(', ')
+  if (descriptorRoute && !has(descriptorRoute)) {
+    return `refusing to switch: this subagent's resume route `
+      + `${descriptorRoute.provider}/${descriptorRoute.model} (from its durable subagent/descriptor) `
+      + `is not in its allowedModels (${list || '(empty)'}); cold resume is already NOT_RESUMABLE. `
+      + 'Appending a new policy or descriptor cannot fix it (both are first-wins); create a replacement subagent.'
+  }
+  if (route && !has(route)) {
+    return `refusing to switch to ${route.provider}/${route.model}: that route is not in this subagent's `
+      + `allowedModels (${list || '(empty)'}). Switching would leave it unresumable after it goes cold. `
+      + 'Use one of the allowed routes, or add the route in profile settings (new sessions only) and recreate the subagent.'
+  }
+  return undefined
+}
+
 /** The one fixed per-session markdown file. Plans live in plan-keeper, not md. */
 export const SESSION_FILES = Object.freeze(['handover'])
 
@@ -238,8 +275,8 @@ export function sessionShortId(sessionId) {
 }
 
 /**
- * Fixed missing-file skeleton for handover.md. Plan.md is retired: per-session
- * plans belong to plan-keeper's plan_write, workspace plans to project_plan_*.
+ * Fixed missing-file skeleton for handover.md. Plans live in plan-keeper's
+ * workspace project plan tools (`project_plan_*`), not in markdown.
  * @param file - only 'handover' is supported.
  * @param info - session id, optional title, and timestamp.
  * @returns markdown text (empty string for any other file name).
@@ -274,8 +311,9 @@ export function sessionFileSkeleton(file, { sessionId, title, now = new Date() }
 
 /** Retired plan.md: explicit message pointing callers at plan-keeper. */
 export function retiredPlanFileMessage() {
-  return 'plan.md is retired: use plan-keeper\'s plan_write for session plans and project_plan_* for workspace plans '
-    + '(do not write plans into markdown). Only handover.md is managed by butler_session_files.'
+  return 'plan.md is retired: use plan-keeper\'s project_plan_read/project_plan_write/project_plan_update for the '
+    + 'workspace project plan (do not write plans into markdown). Maintain handover.md with the ordinary '
+    + 'read/write/edit tools.'
 }
 
 /** Refresh the title and `- 更新：` metadata lines when they are present. */

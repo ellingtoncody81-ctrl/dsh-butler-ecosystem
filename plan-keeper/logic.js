@@ -193,41 +193,24 @@ export function applyProjectUpdate(current, args, sessionId) {
   return { ...current, steps, revision: current.revision + 1, updatedAt: Date.now(), updatedBy: sessionId }
 }
 
-/** Wire shape shared by both session tools' canonical plan output. */
-export const planOutputProperties = {
-  goal: { type: 'string', required: true },
-  steps: {
-    type: 'array',
-    required: true,
-    items: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        id: { type: 'string', required: true },
-        title: { type: 'string', required: true },
-        status: { type: 'string', required: true, enum: [...STATUSES] },
-        notes: { type: 'string' },
-      },
-    },
+const countsOutputProperties = {
+  type: 'object',
+  additionalProperties: false,
+  required: true,
+  properties: {
+    pending: { type: 'integer', required: true },
+    inProgress: { type: 'integer', required: true },
+    completed: { type: 'integer', required: true },
   },
-  counts: {
-    type: 'object',
-    additionalProperties: false,
-    required: true,
-    properties: {
-      pending: { type: 'integer', required: true },
-      inProgress: { type: 'integer', required: true },
-      completed: { type: 'integer', required: true },
-    },
-  },
-  next: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      id: { type: 'string', required: true },
-      title: { type: 'string', required: true },
-      status: { type: 'string', required: true, enum: [...STATUSES] },
-    },
+}
+
+const nextOutputProperties = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    status: { type: 'string', required: true, enum: [...STATUSES] },
   },
 }
 
@@ -254,19 +237,8 @@ export const projectOutputProperties = {
       },
     },
   },
-  counts: planOutputProperties.counts,
-  next: planOutputProperties.next,
-}
-
-/** Canonical session plan value. */
-export function planValue(plan) {
-  const next = nextStep(plan.steps)
-  return {
-    goal: plan.goal,
-    steps: plan.steps,
-    counts: countSteps(plan.steps),
-    ...(next ? { next: { id: next.id, title: next.title, status: next.status } } : {}),
-  }
+  counts: countsOutputProperties,
+  next: nextOutputProperties,
 }
 
 /** Canonical project plan value. */
@@ -281,41 +253,6 @@ export function projectValue(plan) {
     counts: countSteps(plan.steps),
     ...(next ? { next: { id: next.id, title: next.title, status: next.status } } : {}),
   }
-}
-
-/** Whole session plan rendering with full notes, within the read budget. */
-export function renderFullPlan(plan) {
-  const lines = [`Goal: ${plan.goal}`, 'Steps:']
-  let used = lines[0].length + lines[1].length + 2
-  let omitted = 0
-  for (const step of plan.steps) {
-    const head = `- [${step.status}] ${step.id}: ${step.title}`
-    if (used + head.length + 1 > READ_CHAR_BUDGET) {
-      omitted++
-      continue
-    }
-    lines.push(head)
-    used += head.length + 1
-    if (step.notes) {
-      const full = `  notes: ${step.notes}`
-      if (used + full.length + 1 <= READ_CHAR_BUDGET) {
-        lines.push(full)
-        used += full.length + 1
-      } else {
-        const marker = `  notes: [truncated — call plan_read with stepId ${JSON.stringify(step.id)} for the full note]`
-        lines.push(marker)
-        used += marker.length + 1
-      }
-    }
-  }
-  if (omitted > 0) {
-    lines.push(`…${omitted} more steps omitted for length; call plan_read with stepId for their details.`)
-  }
-  const counts = countSteps(plan.steps)
-  const next = nextStep(plan.steps)
-  lines.push(`Progress: ${counts.completed}/${plan.steps.length} completed.`)
-  lines.push(next ? `Next: ${next.id} — ${next.title}` : 'All steps completed.')
-  return lines.join('\n')
 }
 
 /** Whole project plan rendering with full notes and tried routes, within the read budget. */
@@ -358,44 +295,6 @@ export function renderProjectFull(plan) {
   lines.push(`Progress: ${counts.completed}/${plan.steps.length} completed.`)
   lines.push(next ? `Next: ${next.id} — ${next.title}` : 'All steps completed.')
   return lines.join('\n')
-}
-
-/** Compact session-plan prompt rendering; tombstone when fully completed.
- * Critical lines (progress, next step, guidance) come BEFORE the step list so
- * tail truncation drops step details, never the anti-repetition anchors. */
-export function renderPlanForPrompt(plan) {
-  if (!plan) return ''
-  const counts = countSteps(plan.steps)
-  const next = nextStep(plan.steps)
-  if (!next) {
-    return [
-      '## Saved plan (persistent; survives context compaction)',
-      `Previous plan completed (${counts.completed}/${plan.steps.length} steps): ${truncate(plan.goal, 200)}`,
-      'For new work, save a new plan with plan_write. The completed plan remains readable via plan_read.',
-    ].join('\n')
-  }
-  const lines = [
-    '## Saved plan (persistent; survives context compaction)',
-    `Goal: ${truncate(plan.goal, 500)}`,
-    `Progress: ${counts.completed}/${plan.steps.length} completed.`,
-    `Next step: ${next.id} — ${truncate(next.title, 160)}`,
-    'This plan is the authoritative record of work already done. Do not redo completed steps, '
-    + 'even if the conversation history was compacted and you no longer recall doing them. '
-    + 'Continue from the next step. While plan mode is active, follow its guidance; this plan '
-    + 'records implementation progress only. Call plan_read for full step notes, and plan_write to '
-    + 'record status changes and decisions as you progress.',
-    'Steps:',
-  ]
-  let notesShown = false
-  for (const step of plan.steps) {
-    let line = `- [${step.status}] ${step.id}: ${truncate(step.title, 160)}`
-    if (!notesShown && step.status === 'in_progress' && step.notes) {
-      line += ` (notes: ${truncate(step.notes, PROMPT_NOTE_LIMIT)})`
-      notesShown = true
-    }
-    lines.push(line)
-  }
-  return capPrompt(lines)
 }
 
 /**

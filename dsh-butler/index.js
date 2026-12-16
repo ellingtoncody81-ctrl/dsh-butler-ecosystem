@@ -22,12 +22,13 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, shouldPruneDelivered, deliveryDecision, observeStatus, stallDue, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert, toolRepairRefusal, formatToolRepairResult,
+import { truncate, countStatuses, formatRoute, shouldPruneHealth, observeStatus, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert, toolRepairRefusal, formatToolRepairResult,
   errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer,
   credentialFailure, credentialState, modelErrorFromEvent, TOOL_CONVENTIONS_SECTION,
-  SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
+  SESSION_FILES, sessionShortId, sessionFileSkeleton, handoverStatusSummary,
   pluginManagerGuardReason, resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
-  buildColdSessionRows, sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage } from './logic.js'
+  buildColdSessionRows, sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage,
+  subagentModelSwitchProblem } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -72,6 +73,14 @@ const MAX_SESSIONS_IN_REPORT = 30
 const MAX_COLD_SESSIONS_IN_REPORT = 20
 const MAX_ATTEMPTS = 3
 
+/** Every global tool registered below; hidden from non-butler agents via tools.restrict. */
+const BUTLER_TOOL_NAMES = Object.freeze([
+  'butler_report', 'butler_send', 'butler_models', 'butler_set_model', 'butler_set_team',
+  'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
+  'butler_delete_workspace', 'butler_answer_question', 'butler_compact', 'butler_repair_tools',
+  'butler_tool_diagnose', 'butler_goal',
+])
+
 const outboxRecordSchema = zod.object({
   id: zod.string(),
   targetSessionId: zod.string(),
@@ -85,13 +94,14 @@ const outboxRecordSchema = zod.object({
   deliveredAt: zod.number().optional(),
   /** Original user/butler input when a short prefix resolved to targetSessionId. */
   targetInput: zod.string().optional(),
-  /** New records track delivered/consumed lifecycle across restarts. */
-  lifecycleTracked: zod.boolean().optional(),
   /** Set once a completed target turn consumed the delivered brief. */
   consumedAt: zod.number().optional(),
   /** Set when an aborted/cold turn put an unconsumed brief back to pending. */
   requeuedAt: zod.number().optional(),
   requeueReason: zod.string().optional(),
+  /** Startup backlog cleanup: delivered-but-unconsumed rows are archived, never re-sent. */
+  archivedAt: zod.number().optional(),
+  archivedReason: zod.string().optional(),
   /** Human-readable failure classification and detail for failed deliveries. */
   failureReason: zod.string().optional(),
   failureDetail: zod.string().optional(),
@@ -318,37 +328,39 @@ export async function apply(ctx, config) {
     }
   }
 
-  // A process/plugin restart can interrupt the async requeue in the disposed
-  // handler above. Re-arm any lifecycle-tracked brief that was still marked
-  // delivered (not consumed) at activation; older records without the marker
-  // are left alone so pre-existing history is not replayed as new work.
-  const requeueUnconfirmedOnRestart = async () => {
+  // NOTE: no startup re-delivery of `delivered` messages. A previous experiment
+  // re-queued every delivered-but-unconsumed brief on plugin restart; on
+  // 2026-12-15 it re-sent 16 messages in one burst (delivered messages whose
+  // target had not completed a turn before the restart). Delivery stays
+  // at-least-once with a 3-attempt cap; restart must not replay `delivered`
+  // records. Live turn aborts/disposals are still requeued by the handlers above.
+  //
+  // Startup backlog cleanup: delivered-but-unconsumed rows are historical
+  // backlog (218 on 2026-12-15). They are never re-sent; archive them ONCE into
+  // 'canceled' with archivedAt/archivedReason so they leave the active counters
+  // and cannot queue again. Idempotent: rows already archived are skipped.
+  const archiveDeliveredBacklog = async () => {
+    let archived = 0
     for (const key of [...outbox.keys()]) {
       const message = outbox.get(key)
       if (!message || message.status !== 'delivered' || message.consumedAt !== undefined
-        || message.lifecycleTracked !== true) continue
+        || message.archivedAt !== undefined) continue
       await outbox.update(key, current => {
-        if (current.status !== 'delivered' || current.consumedAt !== undefined) return current
-        const attempts = Number(current.attempts) || 0
-        if (attempts >= MAX_ATTEMPTS) {
-          return {
-            ...current,
-            status: 'failed',
-            failureReason: 'delivery lost before shutdown',
-            failureDetail: 'plugin restarted before delivery was confirmed consumed',
-          }
-        }
+        if (current.status !== 'delivered' || current.consumedAt !== undefined
+          || current.archivedAt !== undefined) return current
         return {
           ...current,
-          status: 'pending',
-          requeuedAt: Date.now(),
-          requeueReason: 'plugin restarted before delivery was confirmed consumed',
+          status: 'canceled',
+          archivedAt: Date.now(),
+          archivedReason: 'startup backlog cleanup: delivered-but-unconsumed is never re-sent',
         }
-      }).catch(error => ctx.logger.warn('butler: could not requeue delivered brief %s on startup: %o', key, error))
+      }).catch(error => ctx.logger.warn('butler: could not archive delivered backlog %s: %o', key, error))
+      archived += 1
     }
+    if (archived > 0) ctx.logger.warn('butler: archived %d delivered-but-unconsumed outbox rows at startup (not re-sent)', archived)
   }
-  void requeueUnconfirmedOnRestart().catch(error =>
-    ctx.logger.warn('butler: could not reconcile delivered briefs on startup: %o', error))
+  void archiveDeliveredBacklog().catch(error =>
+    ctx.logger.warn('butler: could not archive delivered backlog on startup: %o', error))
 
   // Cold-target waking: a resumed session is kept live so it stays visible in
   // the sidebar and can be opened at any time. Resuming loads the session but
@@ -475,36 +487,6 @@ export async function apply(ctx, config) {
       }
     }
     return { ...location, content, created }
-  }
-  /** Replace a fixed session file with supplied content or the fresh skeleton. */
-  const writeSessionMarkdown = async (workspace, sessionId, file, content, { title, now = new Date() } = {}) => {
-    const location = sessionFileLocation(workspace, sessionId, file)
-    // Initialize the directory/file from the fixed skeleton first when absent.
-    await ensureSessionMarkdown(workspace, sessionId, file, { title, now })
-    await mkdir(location.dir, { recursive: true })
-    let next
-    if (content === undefined || content === null) {
-      next = sessionFileSkeleton(file, { sessionId, title, now })
-    } else {
-      next = String(content)
-      next = refreshSessionFileMeta(next, file, { title, now })
-      if (!next.endsWith('\n')) next += '\n'
-    }
-    await writeFile(location.target, next, 'utf8')
-    return { ...location, content: next }
-  }
-  /** Ensure the file exists (skeleton first), then append content at the end. */
-  const appendSessionMarkdown = async (workspace, sessionId, file, content, { title, now = new Date() } = {}) => {
-    const ensured = await ensureSessionMarkdown(workspace, sessionId, file, { title, now })
-    let next = ensured.content
-    if (content !== undefined && content !== null && String(content).length > 0) {
-      const addition = String(content)
-      const separator = next.length === 0 ? '' : next.endsWith('\n') ? '\n' : '\n\n'
-      next = `${next}${separator}${addition}${addition.endsWith('\n') ? '' : '\n'}`
-    }
-    next = refreshSessionFileMeta(next, file, { title, now })
-    await writeFile(ensured.target, next, 'utf8')
-    return { ...ensured, content: next }
   }
   /** Auto-provision the handover skeleton for a root agent when it is created/opened. */
   const provisionSessionFiles = async (agent) => {
@@ -854,7 +836,6 @@ export async function apply(ctx, config) {
         kind: 'alert',
         createdAt: Date.now(),
         status: 'pending',
-        lifecycleTracked: true,
         ...(dedupeKey === undefined ? {} : { dedupeKey }),
       })
       if (dedupeKey !== undefined && resolvedQuestionAlerts.has(dedupeKey)) await cancelQuestionAlert(id)
@@ -1109,19 +1090,10 @@ export async function apply(ctx, config) {
           lines.push(`## Projects: read failed (${String(error && error.message || error)}).`)
         }
 
-        // Live sessions with health flags. Each row also names the session's OWN
-        // plan goal so parallel tasks in one workspace are not mistaken for one
-        // project (workspace project plans are shared, session plans are not).
+        // Live sessions with health flags. Workspace project plans are shared by
+        // every session in the same working directory, so rows note that.
         const agents = ctx.agents.list()
         lines.push(`## Live sessions (${agents.length})`)
-        const planKeeperSessions = (() => {
-          try {
-            const domainHandle = ctx.storageDomain.get('plan_keeper')
-            return domainHandle === undefined ? undefined : domainHandle.table('plans')
-          } catch {
-            return undefined
-          }
-        })()
         const perWorkspace = new Map()
         for (const agent of agents) {
           const ws = cwdOf(agent.session)
@@ -1135,15 +1107,9 @@ export async function apply(ctx, config) {
           const route = selection
             ? ` ${selection.provider}/${selection.model}${selection.reasoningEffort ? `@${selection.reasoningEffort}` : ''}`
             : ''
-          let task = ''
-          const ownPlan = planKeeperSessions === undefined ? undefined : planKeeperSessions.get(agent.session.id)
-          if (ownPlan) {
-            const done = ownPlan.steps.filter(step => step.status === 'completed').length
-            task = ` — task: ${truncate(ownPlan.goal, 80)} (${done}/${ownPlan.steps.length})`
-          }
           const shared = (perWorkspace.get(cwdOf(agent.session)) || 0) > 1
             ? ' (workspace shared with other sessions)' : ''
-          lines.push(`- ${agent.session.id} [${agent.status}]${route} ${cwdOf(agent.session)}${shared}${task}${flag}${seen}`)
+          lines.push(`- ${agent.session.id} [${agent.status}]${route} ${cwdOf(agent.session)}${shared}${flag}${seen}`)
           // Fixed per-session handover: show its CURRENT STATUS summary (— when absent/empty).
           let handoverSummary = '—'
           try {
@@ -1243,10 +1209,6 @@ export async function apply(ctx, config) {
           required: true,
           description: `The brief: context, requirement, and acceptance criteria, self-contained (max ${MAX_BRIEF} characters).`,
         },
-        attachHandover: {
-          type: 'boolean',
-          description: 'Optional. When true, append the target session handover.md (truncated to 4000 characters) to the brief.',
-        },
       },
       output: {
         schema: {
@@ -1257,7 +1219,6 @@ export async function apply(ctx, config) {
             targetSessionId: { type: 'string', required: true },
             requestedTargetSessionId: { type: 'string' },
             delivery: { type: 'string', required: true },
-            handoverAttached: { type: 'boolean' },
           },
         },
         render: (_args, value) => {
@@ -1268,10 +1229,7 @@ export async function apply(ctx, config) {
           const text = resolvedInput === undefined
             ? delivery
             : `queued for ${value.targetSessionId} (resolved from ${resolvedInput}) — ${detail}`
-          return [{
-            type: 'text',
-            text: text + (value.handoverAttached ? ' (handover.md attached at ≤4000 chars)' : ''),
-          }]
+          return [{ type: 'text', text }]
         },
       },
       isConcurrencySafe: () => false,
@@ -1283,39 +1241,16 @@ export async function apply(ctx, config) {
         if (text.length > MAX_BRIEF) throw new Error(`invalid brief: \`text\` exceeds ${MAX_BRIEF} characters`)
         const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
         const targetSessionId = resolved.sessionId
-        let handoverAttached = false
-        let body = text
-        if (args.attachHandover === true) {
-          const liveTarget = resolved.liveAgent
-          const workspace = liveTarget !== undefined
-            ? cwdOf(liveTarget.session)
-            : (resolved.session.cwd || resolved.session.workspace || '')
-          if (workspace) {
-            try {
-              const handover = await readSessionMarkdown(workspace, targetSessionId, 'handover')
-              if (handover !== undefined) {
-                const clipped = handover.length > 4000
-                  ? `${handover.slice(0, 4000)}\n…[handover truncated at 4000 chars]`
-                  : handover
-                body = `${text}\n\n--- 目标会话 handover.md ---\n${clipped}`
-                handoverAttached = true
-              }
-            } catch (error) {
-              ctx.logger.warn('butler: could not attach handover for %s: %o', targetSessionId, error)
-            }
-          }
-        }
         const id = randomUUID()
         await outbox.put(id, {
           id,
           targetSessionId,
           targetInput: requestedTargetSessionId,
           fromSessionId: exec.agent ? exec.agent.session.id : '',
-          text: body,
+          text,
           kind: 'brief',
           createdAt: Date.now(),
           status: 'pending',
-          lifecycleTracked: true,
         })
         const live = resolved.liveAgent !== undefined
         return {
@@ -1325,7 +1260,6 @@ export async function apply(ctx, config) {
           delivery: live
             ? 'queued — the brief enters the target\'s context at its next step boundary and is marked consumed only when that turn completes. NOT consumed yet.'
             : 'queued — butler is resuming the cold target now; the brief enters its context at the target\'s next step boundary and is marked consumed only when that turn completes. NOT consumed yet.',
-          handoverAttached,
         }
       },
     }))
@@ -1460,6 +1394,10 @@ export async function apply(ctx, config) {
         + 'Restricted to the registered butler session. The switch is durable and applies from the target\'s next step; '
         + 'a running step keeps the model it started with. The route is validated against the live LLM catalog; '
         + 'discover authorized routes and effort ids with list_subagent_models first. '
+        + 'For a subagent, the requested route must be in the session\'s subagent/model-selection-policy allowedModels; '
+        + 'a route outside it (or a session whose descriptor route is already outside it) is REFUSED because the subagent '
+        + 'would become NOT_RESUMABLE when it goes cold. That policy is first-wins and cannot be patched by appending; '
+        + 'use an allowed route or create a replacement subagent. '
         + 'Omitting reasoningEffort follows the adapter default (it does not inherit the previous effort).',
       parameters: {
         targetSessionId: {
@@ -1545,6 +1483,41 @@ export async function apply(ctx, config) {
             ? ` (${availability.refs.join(', ')})`
             : availability.oauth ? ' (OAuth sign-in required)' : ''
           throw new Error(`provider "${provider}" has no stored credential${reason}; switching would leave the session unable to run`)
+        }
+        // Subagent guard: switching to a route outside the session's
+        // subagent/model-selection-policy allowedModels (or touching a session
+        // whose durable descriptor route is already outside it) makes cold
+        // resume fail with NOT_RESUMABLE. Both the policy projection and the
+        // descriptor are first-wins, so refuse instead of trying to patch them.
+        if (target.session.header?.origin === 'subagent') {
+          let policy
+          try {
+            policy = ctx.sessionProjections?.stateOf?.(target.session, 'subagentModelSelectionPolicy')
+          } catch (error) {
+            ctx.logger.warn('butler: could not read subagentModelSelectionPolicy for %s: %o', targetSessionId, error)
+          }
+          const descriptor = (() => {
+            try {
+              const events = typeof target.session.ownEvents === 'function'
+                ? target.session.ownEvents()
+                : (typeof target.session.snapshotEvents === 'function' ? target.session.snapshotEvents() : [])
+              const first = events.find(event => event?.type === 'subagent/descriptor')
+              const data = first?.data
+              if (data && typeof data.agentProvider === 'string' && typeof data.agentModel === 'string') {
+                return { provider: data.agentProvider, model: data.agentModel }
+              }
+            } catch (error) {
+              ctx.logger.warn('butler: could not read subagent descriptor for %s: %o', targetSessionId, error)
+            }
+            return undefined
+          })()
+          const problem = subagentModelSwitchProblem({
+            isSubagent: true,
+            policy,
+            route: { provider, model },
+            descriptorRoute: descriptor,
+          })
+          if (problem !== undefined) throw new Error(problem)
         }
         const previous = target.model.current()
         target.model.select({ provider, model, ...(effort ? { reasoningEffort: effort } : {}) })
@@ -1730,7 +1703,6 @@ export async function apply(ctx, config) {
             createdAt: Date.now(),
             status: 'pending',
             attempts: 0,
-            lifecycleTracked: true,
           }).catch(error => ctx.logger.warn('butler: could not queue opening message: %o', error))
         }
         return {
@@ -2810,133 +2782,6 @@ export async function apply(ctx, config) {
         }
       },
     }))
-    const offSessionFiles = ctx.tools.register(defineTool({
-      name: 'butler_session_files',
-      description: 'Read or maintain the ONE fixed per-session markdown file in the target session workspace: '
-        + '`.butler/sessions/<sid8>/handover.md` (sid8 = first 8 characters after `session-`). '
-        + 'write/append initialize a missing file from the fixed skeleton; write replaces the file (or writes the '
-        + 'fresh skeleton when content is omitted); append adds content at the end; read returns the current text; '
-        + 'list ensures the file exists and returns its path and size. Plans are NOT markdown: use plan-keeper\'s '
-        + 'plan_write (session-level) or project_plan_* (workspace-level); `file: "plan"` is rejected with that hint. '
-        + 'Evidence belongs in handover.md under ## 证据 — do not create loose md files in the workspace root or .butler/evidence. '
-        + 'Restricted to the registered butler session. Path traversal in targetSessionId/file is rejected; '
-        + 'the target session must be live and is never auto-resumed.',
-      parameters: {
-        targetSessionId: {
-          type: 'string',
-          required: true,
-          description: 'Full session id or unique prefix (from butler_report/butler_models). Must be live; its workspace owns .butler/sessions.',
-        },
-        action: {
-          type: 'string',
-          required: true,
-          enum: ['read', 'write', 'append', 'list'],
-          description: 'File operation.',
-        },
-        file: {
-          type: 'string',
-          enum: ['handover'],
-          description: 'Only handover. Required for read/write/append; list returns it. Passing "plan" is rejected: use plan_write/project_plan_*.',
-        },
-        content: {
-          type: 'string',
-          description: 'Markdown content for write/append. Omit on write to (re)write the fixed skeleton.',
-        },
-      },
-      output: {
-        schema: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            sessionId: { type: 'string', required: true },
-            sid8: { type: 'string', required: true },
-            action: { type: 'string', required: true },
-            file: { type: 'string' },
-            path: { type: 'string' },
-            exists: { type: 'boolean' },
-            content: { type: 'string' },
-            chars: { type: 'number' },
-            files: {
-              type: 'array',
-              items: {
-                type: 'object',
-                additionalProperties: false,
-                properties: {
-                  file: { type: 'string', required: true },
-                  path: { type: 'string', required: true },
-                  exists: { type: 'boolean', required: true },
-                  chars: { type: 'number', required: true },
-                },
-              },
-            },
-          },
-        },
-        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
-      },
-      isConcurrencySafe: () => false,
-      async execute(args, exec) {
-        const requestedTargetSessionId = String(args.targetSessionId ?? '').trim()
-        if (!requestedTargetSessionId) throw new Error('`targetSessionId` must be a non-empty string')
-        const action = String(args.action ?? '')
-        if (!['read', 'write', 'append', 'list'].includes(action)) {
-          throw new Error('`action` must be one of read, write, append, list')
-        }
-        const resolved = await resolveTargetSession(requestedTargetSessionId, { signal: exec.signal })
-        const targetSessionId = resolved.sessionId
-        const sid8 = sessionShortId(targetSessionId)
-        if (sid8 === undefined) {
-          throw new Error(`invalid targetSessionId for session files (path traversal or unsupported characters): ${requestedTargetSessionId}`)
-        }
-        const target = resolved.liveAgent ?? ctx.agents.get(targetSessionId)
-        if (target === undefined) {
-          throw new Error(`target session ${targetSessionId} is not live; open it first (butler_session_files never resumes a session)`)
-        }
-        const workspace = cwdOf(target.session)
-        if (typeof workspace !== 'string' || workspace.trim().length === 0) {
-          throw new Error(`target session ${targetSessionId} has no known workspace`)
-        }
-        const title = sessionTitleOf(target.session)
-        const now = new Date()
-        if (args.file !== undefined && String(args.file) === 'plan') {
-          // Retired even for list: never silently treat a plan request as a handover request.
-          throw new Error(retiredPlanFileMessage())
-        }
-        if (action === 'list') {
-          const files = []
-          for (const file of SESSION_FILES) {
-            const item = await ensureSessionMarkdown(workspace, targetSessionId, file, { title, now })
-            files.push({ file, path: item.relative, exists: true, chars: item.content.length })
-          }
-          return { sessionId: targetSessionId, sid8, action, files }
-        }
-        const file = String(args.file ?? '')
-        if (!SESSION_FILES.includes(file)) {
-          throw new Error(file === 'plan' ? retiredPlanFileMessage() : '`file` must be "handover"')
-        }
-        const location = sessionFileLocation(workspace, targetSessionId, file)
-        if (action === 'read') {
-          const content = await readSessionMarkdown(workspace, targetSessionId, file)
-          return {
-            sessionId: targetSessionId,
-            sid8,
-            action,
-            file,
-            path: location.relative,
-            exists: content !== undefined,
-            ...(content === undefined ? {} : { content }),
-          }
-        }
-        if (args.content !== undefined && typeof args.content !== 'string') {
-          throw new Error('`content` must be a string when provided')
-        }
-        if (action === 'write') {
-          const written = await writeSessionMarkdown(workspace, targetSessionId, file, args.content, { title, now })
-          return { sessionId: targetSessionId, sid8, action, file, path: written.relative, exists: true, chars: written.content.length }
-        }
-        const appended = await appendSessionMarkdown(workspace, targetSessionId, file, args.content, { title, now })
-        return { sessionId: targetSessionId, sid8, action, file, path: appended.relative, exists: true, chars: appended.content.length }
-      },
-    }))
     return () => {
       offReport()
       offSend()
@@ -2953,9 +2798,82 @@ export async function apply(ctx, config) {
       offRepairTools()
       offToolDiagnose()
       offGoal()
-      offSessionFiles()
     }
   })
+
+  // ---- Tool visibility: non-butler agents must not even see butler_* ----
+  // Tools are registered context-globally, so without this every session's
+  // request header carries all 15 butler tool schemas even though the guard
+  // denies them. Each non-butler agent gets an agent-scoped
+  // tools.restrict({ deny }) owned by its own context; it is lifted when the
+  // user registers that session (or a verified fork takes over the role) and
+  // re-applied when it loses the role. The deny list is intersected with the
+  // tools actually registered, so a partial registration or ordering
+  // difference never throws; the guard stays as the enforcement backstop.
+  const hiddenToolDisposers = new Map()
+  const butlerToolNamesFor = (agent) => {
+    try {
+      const visible = ctx.tools.definitions(agent)
+      if (Array.isArray(visible)) {
+        const names = new Set(visible.map(definition => definition?.name))
+        return BUTLER_TOOL_NAMES.filter(name => names.has(name))
+      }
+    } catch { /* fall back to the full list */ }
+    return [...BUTLER_TOOL_NAMES]
+  }
+  const hideButlerTools = (agent) => {
+    if (hiddenToolDisposers.has(agent)) return
+    const deny = butlerToolNamesFor(agent)
+    if (deny.length === 0) return
+    try {
+      const dispose = agent.ctx.effect(() => agent.ctx.tools.restrict({ deny }))
+      hiddenToolDisposers.set(agent, dispose)
+    } catch (error) {
+      ctx.logger.warn('butler: could not hide butler tools from %s: %o', agent?.session?.id, error)
+    }
+  }
+  const showButlerTools = (agent) => {
+    const dispose = hiddenToolDisposers.get(agent)
+    if (dispose === undefined) return
+    hiddenToolDisposers.delete(agent)
+    try { dispose() } catch (error) {
+      ctx.logger.warn('butler: could not restore butler tools for %s: %o', agent?.session?.id, error)
+    }
+  }
+  /** Tools stay visible to the session that may hold/claim the role (same rule as the guard). */
+  const butlerToolAllowed = (agent, registry) => {
+    if (!registry.butlerSessionId) return false
+    if (agent.session.id === registry.butlerSessionId) return true
+    const registeredAgent = ctx.agents.get(registry.butlerSessionId)
+    try {
+      return butlerIdentityDecision({
+        callerSessionId: agent.session.id,
+        callerCwd: cwdOf(agent.session),
+        callerCreatedAt: agent.session.header?.createdAt,
+        callerIsRoot: ctx.subagents.rootOf(agent) === agent,
+        registeredSessionId: registry.butlerSessionId,
+        registeredCwd: registeredAgent === undefined ? undefined : cwdOf(registeredAgent.session),
+        registeredAt: registry.registeredAt,
+        registeredStillLive: registeredAgent !== undefined,
+        callerIsForkOfRegistered: registeredAgent === undefined
+          ? false
+          : isVerifiedForkOf(agent.session, registeredAgent.session),
+      }).action !== 'deny'
+    } catch {
+      return false
+    }
+  }
+  const syncButlerToolVisibility = () => {
+    const registry = domain.global.get()
+    for (const agent of ctx.agents.list()) {
+      try {
+        if (butlerToolAllowed(agent, registry)) showButlerTools(agent)
+        else hideButlerTools(agent)
+      } catch (error) {
+        ctx.logger.warn('butler: tool visibility sync failed for %s: %o', agent?.session?.id, error)
+      }
+    }
+  }
 
   // Monotonic authority guard: global coordination tools belong to the
   // registered butler session only. Registration itself is user-authority
@@ -2973,13 +2891,7 @@ export async function apply(ctx, config) {
       const reason = pluginManagerGuardReason(exec.arguments?.action)
       if (reason !== undefined) return reason
     }
-    if (exec.name !== 'butler_send' && exec.name !== 'butler_report'
-      && exec.name !== 'butler_models' && exec.name !== 'butler_set_model'
-      && exec.name !== 'butler_set_team' && exec.name !== 'butler_new_session'
-      && exec.name !== 'butler_archive_session' && exec.name !== 'butler_restore_session'
-      && exec.name !== 'butler_list_archived' && exec.name !== 'butler_delete_workspace' && exec.name !== 'butler_answer_question'
-      && exec.name !== 'butler_compact' && exec.name !== 'butler_repair_tools' && exec.name !== 'butler_tool_diagnose'
-      && exec.name !== 'butler_goal' && exec.name !== 'butler_session_files') return undefined
+    if (!BUTLER_TOOL_NAMES.includes(exec.name)) return undefined
     if (!exec.agent) return 'butler tools require an owning agent session'
     const registry = domain.global.get()
     const caller = exec.agent
@@ -3019,7 +2931,8 @@ export async function apply(ctx, config) {
           registeredAt: registry.registeredAt,
           migratedFrom: registry.migratedFrom,
           migratedAt: registry.migratedAt,
-        }).catch(error => ctx.logger.warn('butler: identity rollback failed to persist: %o', error))
+        }).then(() => syncButlerToolVisibility())
+          .catch(error => ctx.logger.warn('butler: identity rollback failed to persist: %o', error))
         return `butler identity restored to ${previousId}: this session took it ${Math.round((now - registry.migratedAt) / 1000)}s ago `
           + 'and is handing it back, which means the earlier migration was a misfire. '
           + `Use /butler in the intended session to choose the butler explicitly.`
@@ -3031,7 +2944,8 @@ export async function apply(ctx, config) {
         registeredAt: registry.registeredAt,
         migratedFrom: previousId,
         migratedAt: now,
-      }).catch(error => ctx.logger.warn('butler: identity migration failed to persist: %o', error))
+      }).then(() => syncButlerToolVisibility())
+        .catch(error => ctx.logger.warn('butler: identity migration failed to persist: %o', error))
       migratedNote.set(caller.session.id, previousId)
       // An identity move silently redirects every future alert, so announce it
       // to BOTH sessions instead of leaving a quiet `Note:` in one report.
@@ -3427,6 +3341,12 @@ export async function apply(ctx, config) {
         }
         continue
       }
+      if (message.status === 'canceled') {
+        if (message.archivedAt && now - message.archivedAt > RETENTION_MS) {
+          await outbox.delete(key).catch(() => {})
+        }
+        continue
+      }
       if (message.status !== 'pending') continue
       // Preserve send order per target: a later brief waits until every earlier
       // pending message for the same target has been steered. Without this, a
@@ -3629,10 +3549,11 @@ export async function apply(ctx, config) {
     }
   })
 
-  // Butler role section lifecycle.
+  // Butler role section lifecycle + tool-visibility sync.
   ctx.effect(() => {
     const offCreated = ctx.on('agent/created', ({ agent }) => {
       if (domain.global.get().butlerSessionId === agent.session.id) registerRole(agent)
+      syncButlerToolVisibility()
     })
     const offDisposed = ctx.on('agent/disposed', ({ agent }) => {
       const disposer = roleDisposers.get(agent)
@@ -3640,17 +3561,27 @@ export async function apply(ctx, config) {
         disposer()
         roleDisposers.delete(agent)
       }
+      // The agent-scoped restriction is owned by the agent context; drop the
+      // stale map entry and keep the remaining agents in sync.
+      hiddenToolDisposers.delete(agent)
+      syncButlerToolVisibility()
     })
     const registry = domain.global.get()
     if (registry.butlerSessionId) {
       const agent = ctx.agents.get(registry.butlerSessionId)
       if (agent) registerRole(agent)
     }
+    // Cover agents already live at activation, then hide from all non-butlers.
+    syncButlerToolVisibility()
     return () => {
       offCreated()
       offDisposed()
       for (const disposer of roleDisposers.values()) disposer()
       roleDisposers.clear()
+      for (const dispose of hiddenToolDisposers.values()) {
+        try { dispose() } catch { /* agent context may already be disposed */ }
+      }
+      hiddenToolDisposers.clear()
     }
   })
 
@@ -3704,7 +3635,6 @@ export async function apply(ctx, config) {
             createdAt: Date.now(),
             status: 'pending',
             attempts: 0,
-            lifecycleTracked: true,
           })
           const live = resolvedTarget.liveAgent !== undefined
           return {
@@ -3722,6 +3652,7 @@ export async function apply(ctx, config) {
          // now that a recipient exists; durable dedupe prevents repeats.
          scanAllLiveQuestions()
         registerRole(agent)
+        syncButlerToolVisibility()
         // Tell the displaced butler why it lost the tools, so it does not sit
         // there wondering (its next butler_* call would just be denied).
         if (previousButler && previousButler !== agent.session.id) {
@@ -3739,7 +3670,6 @@ export async function apply(ctx, config) {
             createdAt: now,
             status: 'pending',
             attempts: 0,
-            lifecycleTracked: true,
           }).catch(error => ctx.logger.warn('butler: handover notice failed: %o', error))
         }
         agent.steer(createUserMessage({

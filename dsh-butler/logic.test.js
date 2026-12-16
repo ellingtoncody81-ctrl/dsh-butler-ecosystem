@@ -21,6 +21,7 @@ import {
   resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
   formatRelativeAge, compactWorkspacePath, buildColdSessionRows,
   sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage,
+  subagentModelSwitchProblem,
 } from './logic.js'
 
 test('global tool-conventions section is short and keeps the playwright boundary', () => {
@@ -42,20 +43,63 @@ test('global tool-conventions section is short and keeps the playwright boundary
   assert.match(section.text, /\.butler\/sessions\/<session-id前8位>\//)
   assert.match(section.text, /handover\.md/)
   assert.match(section.text, /只维护一个文件/)
+  assert.match(section.text, /只写自己的/, 'handover ownership: write only your own file')
   assert.doesNotMatch(section.text, /- `plan\.md`/, 'the old plan.md bullet is gone')
-  assert.match(section.text, /插件重载只能靠用户重启 DSH/)
+  assert.match(section.text, /插件重载交给用户（Plugins 页面或重启）/)
   assert.match(section.text, /不要调 `plugin_manager`/)
-  assert.ok(section.text.length <= 520, `kept short for every request (${section.text.length} chars)`)
+  assert.ok(section.text.length <= 560, `kept short for every request (${section.text.length} chars)`)
 })
 
-test('conventions point plans at plan-keeper instead of md', () => {
+test('conventions point plans at plan-keeper project plans instead of md', () => {
   const section = TOOL_CONVENTIONS_SECTION.text
   assert.match(section, /计划不要写进 md/)
-  assert.match(section, /plan_write/)
   assert.match(section, /project_plan_\*/)
+  assert.doesNotMatch(section, /plan_write/, 'session-level plan_write was removed')
+  assert.match(section, /用 read\/write\/edit 维护/, 'handover is maintained with plain file tools')
   assert.doesNotMatch(section, /每个会话只维护两个文件/)
   assert.doesNotMatch(section, /`plan\.md` —— 计划/)
   assert.match(section, /不要在工作区根目录或 `\.butler\/evidence\/` 新建散装 md/)
+})
+
+test('subagentModelSwitchProblem refuses routes outside allowedModels and already-broken descriptors', () => {
+  const policy = [
+    { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+    { provider: 'deepseek-account', model: 'deepseek-v4-pro' },
+  ]
+  const route = { provider: 'zzzdeepseek', model: 'deepseek-v4.1-flash-1214' }
+  const allowed = { provider: 'deepseek-account', model: 'deepseek-v4-pro' }
+
+  // Non-subagent sessions are unaffected.
+  assert.equal(subagentModelSwitchProblem({ isSubagent: false, policy, route }), undefined)
+  // Subagent with no recorded policy keeps the parent-route default; no plugin refusal.
+  assert.equal(subagentModelSwitchProblem({ isSubagent: true, policy: undefined, route }), undefined)
+  assert.equal(subagentModelSwitchProblem({ isSubagent: true, policy: null, route }), undefined)
+  // Allowed route passes; unknown route is refused with the allowed list.
+  assert.equal(subagentModelSwitchProblem({
+    isSubagent: true, policy, route: allowed, descriptorRoute: allowed,
+  }), undefined)
+  const refused = subagentModelSwitchProblem({
+    isSubagent: true, policy, route, descriptorRoute: allowed,
+  })
+  assert.match(refused, /refusing to switch to zzzdeepseek\/deepseek-v4\.1-flash-1214/)
+  assert.match(refused, /not in this subagent's allowedModels/)
+  assert.match(refused, /qwen-token-plan-cn\/qwen4-max/)
+  assert.match(refused, /unresumable/)
+  // Already-broken descriptor (the real oc2-p1 incident): refuse even an allowed route.
+  const broken = subagentModelSwitchProblem({
+    isSubagent: true, policy, route: allowed, descriptorRoute: route,
+  })
+  assert.match(broken, /resume route zzzdeepseek\/deepseek-v4\.1-flash-1214/)
+  assert.match(broken, /already NOT_RESUMABLE/)
+  assert.match(broken, /first-wins/)
+  // A descriptor outside the policy with no requested route is also refused.
+  assert.match(subagentModelSwitchProblem({
+    isSubagent: true, policy, route: undefined, descriptorRoute: route,
+  }), /already NOT_RESUMABLE/)
+  // Empty policy has no allowed routes.
+  assert.match(subagentModelSwitchProblem({
+    isSubagent: true, policy: [], route: allowed, descriptorRoute: undefined,
+  }), /\(empty\)/)
 })
 
 test('plugin_manager guard allows read-only actions but refuses agent-initiated mutations', () => {
@@ -78,8 +122,9 @@ test('sessionShortId accepts real ids and rejects path traversal', () => {
     assert.equal(sessionShortId(bad), undefined, `reject ${String(bad)}`)
   }
   assert.deepEqual([...SESSION_FILES], ['handover'])
-  assert.match(retiredPlanFileMessage(), /plan_write/)
-  assert.match(retiredPlanFileMessage(), /project_plan_\*/)
+  const retired = retiredPlanFileMessage()
+  assert.match(retired, /project_plan_read\/project_plan_write\/project_plan_update/)
+  assert.match(retired, /read\/write\/edit/)
 })
 
 test('sessionFileSkeleton produces only the handover skeleton; plan is retired', () => {

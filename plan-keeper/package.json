@@ -1,8 +1,8 @@
 {
   "name": "@local/plan-keeper",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
-  "description": "Persistent session and workspace-project plans with CAS concurrency and enforced write authority, visible across context compaction.",
+  "description": "Persistent workspace project plans with CAS concurrency and enforced write authority, visible across context compaction.",
   "type": "module",
   "exports": {
     ".": "./index.js",
