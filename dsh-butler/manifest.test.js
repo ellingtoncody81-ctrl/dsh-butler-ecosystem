@@ -13,7 +13,8 @@ import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, c
   formatInterruptedTurnAlert, modelErrorFromEvent, SESSION_FILES, sessionShortId,
   sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
   resolveSessionReference, formatSessionReferenceError,
-  buildColdSessionRows, sessionTitleFromSummary, sessionTitleText, retiredPlanFileMessage } from './logic.js'
+  buildColdSessionRows, sessionTitleFromSummary, sessionTitleText, retiredPlanFileMessage,
+  subagentModelSwitchProblem, butlerIdentityDecision, isVerifiedForkOf } from './logic.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -48,9 +49,10 @@ test('the profile-facing entry no longer exposes butler_register', () => {
   for (const tool of ['butler_report', 'butler_send', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
     'butler_delete_workspace', 'butler_answer_question', 'butler_compact',
-    'butler_repair_tools', 'butler_tool_diagnose', 'butler_goal', 'butler_session_files']) {
+    'butler_repair_tools', 'butler_tool_diagnose', 'butler_goal']) {
     assert.match(index, new RegExp(`name: '${tool}'`), `tool ${tool} present`)
   }
+  assert.doesNotMatch(index, /name: 'butler_session_files'/, 'butler_session_files was removed')
 })
 
 test('guard covers every butler tool and the registration path', () => {
@@ -58,13 +60,123 @@ test('guard covers every butler tool and the registration path', () => {
   const guardStart = index.indexOf('ctx.tools.guard')
   assert.ok(guardStart > 0, 'guard present')
   const guard = index.slice(guardStart, guardStart + 1600)
+  assert.match(guard, /!BUTLER_TOOL_NAMES\.includes\(exec\.name\)/, 'guard uses the single tool-name list')
+  const namesStart = index.indexOf('const BUTLER_TOOL_NAMES')
+  const namesEnd = index.indexOf('const outboxRecordSchema', namesStart)
+  assert.ok(namesStart > 0 && namesEnd > namesStart, 'tool-name list present')
+  const namesBlock = index.slice(namesStart, namesEnd)
   for (const tool of ['butler_send', 'butler_report', 'butler_models', 'butler_set_model', 'butler_set_team',
     'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
     'butler_delete_workspace', 'butler_answer_question', 'butler_compact',
-    'butler_repair_tools', 'butler_tool_diagnose', 'butler_goal', 'butler_session_files']) {
-    assert.match(guard, new RegExp(tool), `guard names ${tool}`)
+    'butler_repair_tools', 'butler_tool_diagnose', 'butler_goal']) {
+    assert.match(namesBlock, new RegExp(`'${tool}'`), `list names ${tool}`)
   }
+  assert.doesNotMatch(namesBlock, /butler_session_files/)
   assert.match(index, /name: 'butler',[\s\S]*?domain\.global\.set\(/, '/butler command registers directly')
+})
+
+test('non-butler agents get butler tools hidden with agent-scoped tools.restrict', () => {
+  const index = read('index.js')
+  // Static wiring: role lifecycle syncs on creation/disposal, /butler reveals
+  // tools for the newly registered session, and identity migration/rollback
+  // re-sync after persisting the new registry.
+  const visibilityStart = index.indexOf('  // ---- Tool visibility')
+  const guardStart = index.indexOf('  // Monotonic authority guard')
+  assert.ok(visibilityStart > 0 && guardStart > visibilityStart, 'visibility block present')
+  const visibilityBlock = index.slice(visibilityStart, guardStart)
+  assert.match(visibilityBlock, /agent\.ctx\.effect\(\(\) => agent\.ctx\.tools\.restrict\(\{ deny \}\)\)/)
+  assert.match(visibilityBlock, /ctx\.tools\.definitions\(agent\)/, 'intersects with registered names')
+  assert.match(index, /const BUTLER_TOOL_NAMES = Object\.freeze\(\[[\s\S]*?\]\)/)
+  const roleStart = index.indexOf('// Butler role section lifecycle + tool-visibility sync.')
+  const roleEnd = index.indexOf('// Human-facing /butler command.', roleStart)
+  assert.ok(roleStart > 0 && roleEnd > roleStart, 'role lifecycle block present')
+  const roleBlock = index.slice(roleStart, roleEnd)
+  assert.match(roleBlock, /agent\/created[\s\S]*?syncButlerToolVisibility\(\)/)
+  assert.match(roleBlock, /agent\/disposed[\s\S]*?syncButlerToolVisibility\(\)/)
+  assert.match(roleBlock, /syncButlerToolVisibility\(\)\s*\n\s*return \(\) =>/)
+  const commandStart = index.indexOf("definitionId: '@local/dsh-butler'")
+  const commandBlock = index.slice(commandStart, commandStart + 6000)
+  assert.match(commandBlock, /registerRole\(agent\)\s*\n\s*syncButlerToolVisibility\(\)/)
+  assert.match(index, /\.then\(\(\) => syncButlerToolVisibility\(\)\)[\s\S]{0,160}identity rollback/)
+  assert.match(index, /\.then\(\(\) => syncButlerToolVisibility\(\)\)[\s\S]{0,160}identity migration/)
+
+  const namesBlock = index.slice(
+    index.indexOf('const BUTLER_TOOL_NAMES'),
+    index.indexOf('const outboxRecordSchema'),
+  )
+
+  // Behavioral VM run of the real visibility block with fake agent scopes.
+  const folder = 'C:/ws'
+  const toolDefs = ['butler_report', 'butler_send', 'butler_models', 'butler_set_model', 'butler_set_team',
+    'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
+    'butler_delete_workspace', 'butler_answer_question', 'butler_compact', 'butler_repair_tools',
+    'butler_tool_diagnose', 'butler_goal', 'read', 'pwsh']
+  const makeAgent = (id, { isSeeded = false, withAll = true, prefix = 100 } = {}) => {
+    const agent = {
+      session: {
+        id,
+        header: { createdAt: 100, isSeeded },
+        inheritedEventCount: isSeeded ? 2 : 0,
+        eventAt: seq => ({ type: 'x', time: prefix + seq }),
+      },
+      restrictCalls: [],
+      lifted: 0,
+    }
+    agent.ctx = {
+      effect: fn => fn(),
+      tools: {
+        restrict: ({ deny }) => {
+          agent.restrictCalls.push(deny)
+          return () => { agent.lifted += 1 }
+        },
+      },
+    }
+    agent.definitions = withAll ? toolDefs : toolDefs.filter(name => name !== 'butler_goal')
+    return agent
+  }
+  const butlerAgent = makeAgent('session-butler', { prefix: 1 })
+  const otherAgent = makeAgent('session-other', { prefix: 50 })
+  const forkAgent = makeAgent('session-fork', { isSeeded: true, prefix: 1 })
+  const partialAgent = makeAgent('session-partial', { withAll: false, prefix: 90 })
+  const agents = new Map([butlerAgent, otherAgent, forkAgent, partialAgent].map(agent => [agent.session.id, agent]))
+  const registry = { butlerSessionId: 'session-butler', registeredAt: 50 }
+  const warns = []
+  const ctx = {
+    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
+    workingDirectory: { get: () => folder },
+    subagents: { rootOf: agent => agent },
+    tools: { definitions: agent => agent.definitions.map(name => ({ name })) },
+    logger: { warn: (...args) => warns.push(args.join(' ')) },
+  }
+  const domain = { global: { get: () => registry } }
+  const cwdOf = session => ctx.workingDirectory.get(session)
+  const { syncButlerToolVisibility } = runInNewContext(
+    `${namesBlock}\n${visibilityBlock}\n;({ syncButlerToolVisibility })`,
+    { ctx, domain, cwdOf, butlerIdentityDecision, isVerifiedForkOf },
+  )
+
+  syncButlerToolVisibility()
+  assert.equal(butlerAgent.restrictCalls.length, 0, 'the registered butler keeps its tools')
+  assert.equal(forkAgent.restrictCalls.length, 0, 'a verified fork may still claim the role')
+  assert.equal(otherAgent.restrictCalls.length, 1, 'an ordinary session is restricted once')
+  assert.equal(otherAgent.restrictCalls[0].length, 15)
+  assert.ok(otherAgent.restrictCalls[0].includes('butler_send'))
+  assert.match(otherAgent.restrictCalls[0].join(','), /butler_goal/)
+  assert.equal(partialAgent.restrictCalls.length, 1, 'only tools actually registered are denied')
+  assert.equal(partialAgent.restrictCalls[0].length, 14)
+  assert.doesNotMatch(partialAgent.restrictCalls[0].join(','), /butler_goal/)
+  assert.equal(warns.length, 0, 'no unknown-name failures')
+
+  syncButlerToolVisibility()
+  assert.equal(otherAgent.restrictCalls.length, 1, 're-sync does not stack duplicate restrictions')
+
+  // /butler registration moves: the new butler is revealed, the old one hidden.
+  registry.butlerSessionId = 'session-other'
+  syncButlerToolVisibility()
+  assert.equal(otherAgent.lifted, 1, 'restriction lifted for the newly registered session')
+  assert.equal(butlerAgent.restrictCalls.length, 1, 'the displaced session is restricted')
+  assert.equal(forkAgent.restrictCalls.length, 1, 'a fork of another session no longer qualifies')
+  assert.equal(warns.length, 0)
 })
 
 test('plugin_manager mutations are blocked for agents after the reload-hang incident', () => {
@@ -76,7 +188,7 @@ test('plugin_manager mutations are blocked for agents after the reload-hang inci
   assert.match(index, /pluginManagerGuardReason[\s\S]{0,250}from '\.\/logic\.js'/)
   const logic = read('logic.js')
   assert.match(logic, /export function pluginManagerGuardReason\(action\)/)
-  assert.match(logic, /插件重载只能靠用户重启 DSH/)
+  assert.match(logic, /插件重载交给用户（Plugins 页面或重启）/)
   assert.match(logic, /不要调 `plugin_manager`/)
 })
 
@@ -601,6 +713,116 @@ test('butler_set_model checks credentials before selecting and butler_models mar
   assert.match(index, /\[credential issue\]/, 'health flags show the credential label')
 })
 
+// Exercise the real butler_set_model tool with fake LLM/credentials and an
+// in-memory agent, including the subagent model-selection-policy guard.
+function setModelHarness() {
+  const index = read('index.js')
+  const helperStart = index.indexOf('  const cwdOf = (session) => {')
+  const helperEnd = index.indexOf('  const providerCredentialStatus = async (provider) => {')
+  const helperBlock = index.slice(helperStart, helperEnd)
+  const setStart = index.indexOf("    const offSetModel = ctx.tools.register(defineTool({")
+  const setEnd = index.indexOf("    const offSetTeam = ctx.tools.register(defineTool({", setStart)
+  const setBlock = index.slice(setStart, setEnd)
+  const targetId = 'session-11111111-1111-1111-1111-111111111111'
+  let policy
+  let events = []
+  let selected
+  const target = {
+    session: {
+      id: targetId,
+      header: { origin: 'subagent' },
+      ownEvents: () => events,
+      snapshotEvents: () => events,
+    },
+    model: {
+      current: () => ({ provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' }),
+      select: selection => { selected = selection },
+    },
+  }
+  const ctx = {
+    get: service => {
+      if (service === 'llm') {
+        return {
+          listProviders: () => [{ id: 'zzzdeepseek' }, { id: 'deepseek-account' }],
+          resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'max' }] } }),
+        }
+      }
+      if (service === 'sessionQuery') {
+        return { listSessions: async () => [{ header: { id: targetId, cwd: 'C:/ws' }, live: true, persisted: true }] }
+      }
+      if (service === 'workspaceRegistry') {
+        return { list: () => [{ path: 'C:/ws', sessionIds: [targetId] }], archivedSessionIds: [] }
+      }
+      return undefined
+    },
+    sessionProjections: { stateOf: (_session, key) => key === 'subagentModelSelectionPolicy' ? policy : undefined },
+    agents: { get: id => id === targetId ? target : undefined, list: () => [target] },
+    subagents: { rootOf: candidate => candidate },
+    workingDirectory: { get: () => 'C:/ws' },
+    tools: { register: candidate => candidate },
+    logger: { warn() {} },
+  }
+  const { tool } = runInNewContext(`${helperBlock}\n${setBlock}\n;({ tool: offSetModel })`, {
+    ctx, defineTool: candidate => candidate, path, readFile: async () => '', writeFile: async () => {}, mkdir: async () => {},
+    SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
+    resolveSessionReference, formatSessionReferenceError,
+    providerCredentialStatus: async () => ({ status: 'ok', refs: [], oauth: false }),
+    subagentModelSwitchProblem,
+  })
+  return {
+    tool, targetId,
+    setPolicy: value => { policy = value },
+    setEvents: value => { events = value },
+    selected: () => selected,
+    exec: { agent: { session: { id: 'session-butler' } }, signal: new AbortController().signal },
+  }
+}
+
+test('butler_set_model refuses subagent routes outside allowedModels and never selects them', async () => {
+  const h = setModelHarness()
+  const run = args => h.tool.execute({
+    targetSessionId: h.targetId, provider: 'zzzdeepseek', model: 'deepseek-v4.1-flash-1214', reasoningEffort: 'low', ...args,
+  }, h.exec)
+  const policy = [
+    { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+    { provider: 'deepseek-account', model: 'deepseek-v4-pro' },
+  ]
+  h.setPolicy(policy)
+  h.setEvents([{ type: 'subagent/descriptor', data: {
+    agentProvider: 'deepseek-account', agentModel: 'deepseek-v4-pro',
+  } }])
+  // Route not in allowedModels: refused, model untouched.
+  await assert.rejects(run({}), error => /refusing to switch to zzzdeepseek\/deepseek-v4\.1-flash-1214/.test(error.message)
+    && /not in this subagent's allowedModels/.test(error.message)
+    && /unresumable/.test(error.message))
+  assert.equal(h.selected(), undefined, 'model.select is not called on refusal')
+
+  // Allowed route succeeds.
+  await run({ provider: 'deepseek-account', model: 'deepseek-v4-pro' })
+  assert.equal(h.selected().provider, 'deepseek-account')
+  assert.equal(h.selected().model, 'deepseek-v4-pro')
+  assert.equal(h.selected().reasoningEffort, 'low')
+
+  // Already-broken descriptor route (the oc2-p1 incident): any switch is refused.
+  h.setEvents([{ type: 'subagent/descriptor', data: {
+    agentProvider: 'zzzdeepseek', agentModel: 'deepseek-v4.1-flash-1214',
+  } }])
+  await assert.rejects(run({ provider: 'deepseek-account', model: 'deepseek-v4-pro' }),
+    error => /resume route zzzdeepseek\/deepseek-v4\.1-flash-1214/.test(error.message)
+      && /already NOT_RESUMABLE/.test(error.message)
+      && /first-wins/.test(error.message))
+
+  // The index guard must run BEFORE target.model.select.
+  const index = read('index.js')
+  const setStart = index.indexOf("name: 'butler_set_model'")
+  const setEnd = index.indexOf("name: 'butler_set_team'", setStart)
+  const set = index.slice(setStart, setEnd)
+  assert.ok(set.indexOf('subagentModelSwitchProblem({') < set.indexOf('target.model.select('),
+    'subagent policy guard runs before the model selection is committed')
+  assert.match(set, /origin === 'subagent'/)
+  assert.match(set, /subagentModelSelectionPolicy/)
+})
+
 test('providerCredentialStatus probes presence only and resolves missing, native and OAuth routes', async () => {
   const index = read('index.js')
   const block = index.slice(index.indexOf('  const providerCredentialStatus ='),
@@ -798,10 +1020,12 @@ test('butler registers butler:conventions on the global prompt layer for every a
   const en = JSON.parse(read('locale/en.json')).meta.description
   assert.match(zh, /全局工具使用约定/)
   assert.match(en, /global tool-use convention/i)
-  assert.match(zh, /plan_write/)
+  assert.match(zh, /project_plan_\*/)
   assert.match(zh, /handover\.md/)
-  assert.match(en, /plan_write/)
+  assert.doesNotMatch(zh, /plan_write/)
+  assert.match(en, /project_plan_\*/)
   assert.match(en, /handover\.md/)
+  assert.doesNotMatch(en, /plan_write/)
   assert.match(read('README.md'), /## 全局工具使用约定/)
 })
 
@@ -1028,20 +1252,19 @@ test('butler_goal is guard restricted to the registered butler and refuses missi
   assert.match(body, /never auto-resumes a session/)
   assert.match(body, /GOAL_ALREADY_EXISTS/)
   assert.match(body, /blockedReason defaults to/)
-  assert.match(index, /exec\.name !== 'butler_goal'/)
+  assert.match(index, /!BUTLER_TOOL_NAMES\.includes\(exec\.name\)/)
   assert.match(index, /offGoal\(\)/)
 })
 
-// Exercise the real session-file helpers + butler_session_files tool with an
-// in-memory fs (the tests never touch the workspace filesystem).
+// Exercise the real session-file helpers with an in-memory fs (the tests
+// never touch the workspace filesystem). butler_session_files was removed;
+// handover.md is maintained with the ordinary read/write/edit tools, and this
+// plugin only auto-provisions the skeleton and reads the status summary.
 function sessionFileHarness() {
   const index = read('index.js')
   const helperStart = index.indexOf('  const cwdOf = (session) => {')
   const helperEnd = index.indexOf('  const providerCredentialStatus = async (provider) => {')
   const helperBlock = index.slice(helperStart, helperEnd)
-  const toolStart = index.indexOf('    const offSessionFiles = ctx.tools.register(defineTool({')
-  const toolEnd = index.indexOf('    return () => {', toolStart)
-  const toolBlock = index.slice(toolStart, toolEnd)
   const files = new Map()
   const dirs = new Set()
   const makeError = (code, message) => { const error = new Error(message); error.code = code; return error }
@@ -1074,96 +1297,41 @@ function sessionFileHarness() {
     tools: { register: candidate => candidate },
     logger: { warn() {} },
   }
-  const { tool, provisionSessionFiles, readSessionMarkdown, sessionFileLocation } = runInNewContext(
-    `${helperBlock}\n${toolBlock}\n;({ tool: offSessionFiles, provisionSessionFiles, readSessionMarkdown, sessionFileLocation })`,
+  const { provisionSessionFiles, readSessionMarkdown, sessionFileLocation } = runInNewContext(
+    `${helperBlock}\n;({ provisionSessionFiles, readSessionMarkdown, sessionFileLocation })`,
     {
-      ctx, defineTool: candidate => candidate, path, readFile, writeFile, mkdir,
+      ctx, path, readFile, writeFile, mkdir,
       SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
       resolveSessionReference, formatSessionReferenceError, retiredPlanFileMessage,
     })
-  return { tool, provisionSessionFiles, readSessionMarkdown, sessionFileLocation, files, dirs, agent, agents,
-    exec: { agent: { session: { id: 'session-butler' } } } }
+  return { provisionSessionFiles, readSessionMarkdown, sessionFileLocation, files, dirs, agent }
 }
 
-test('butler_session_files creates only handover, reads/writes/appends, rejects plan and traversal', async () => {
+test('session-file helpers: only handover, path-safe, skeleton created without overwriting', async () => {
   const h = sessionFileHarness()
   const id = h.agent.session.id
-  const run = args => h.tool.execute({ targetSessionId: id, ...args }, h.exec)
+  const location = h.sessionFileLocation('C:/fake-ws', id, 'handover')
+  assert.equal(location.relative, '.butler/sessions/abcdef12/handover.md')
+  assert.throws(() => h.sessionFileLocation('C:/fake-ws', '../../etc/passwd', 'handover'), /invalid targetSessionId/)
+  assert.throws(() => h.sessionFileLocation('C:/fake-ws', 'session-../../etc/passwd', 'handover'), /invalid targetSessionId/)
+  assert.throws(() => h.sessionFileLocation('C:/fake-ws', id, 'plan'), /plan\.md is retired/)
+  assert.throws(() => h.sessionFileLocation('C:/fake-ws', id, '../../etc/passwd'), /`file` must be "handover"/)
 
-  const listed = await run({ action: 'list' })
-  assert.equal(listed.sid8, 'abcdef12')
-  assert.equal(listed.files.length, 1)
-  assert.equal(listed.files[0].file, 'handover')
-  assert.equal(listed.files[0].path, '.butler/sessions/abcdef12/handover.md')
-  assert.equal(h.files.size, 1)
-
-  const handover = await run({ action: 'read', file: 'handover' })
-  assert.equal(handover.exists, true)
-  assert.match(handover.content, /^# 交接 — 测试会话/)
-  for (const heading of ['目标', '当前状态', '关键决策', '待办', '坑与失败尝试', '证据']) {
-    assert.match(handover.content, new RegExp(`^## ${heading}$`, 'm'), `handover heading ${heading}`)
-  }
-  // plan.md is retired: every action that names it is rejected with the plan-keeper hint.
-  for (const action of ['read', 'write', 'append', 'list']) {
-    await assert.rejects(run({ action, file: 'plan' }),
-      error => /plan\.md is retired/.test(error.message)
-        && /plan_write/.test(error.message)
-        && /project_plan_\*/.test(error.message),
-      `action=${action} rejects plan.md`)
-  }
-  assert.equal(h.files.has('C:/fake-ws/.butler/sessions/abcdef12/plan.md'), false,
-    'no plan.md is ever created')
-
-  const written = await run({ action: 'write', file: 'handover', content: '写入内容' })
-  assert.equal(written.exists, true)
-  assert.equal((await run({ action: 'read', file: 'handover' })).content, '写入内容\n')
-  const appended = await run({ action: 'append', file: 'handover', content: '追加内容' })
-  assert.ok(appended.chars > 0)
-  const after = await run({ action: 'read', file: 'handover' })
-  assert.match(after.content, /写入内容/)
-  assert.match(after.content, /追加内容/)
-  // List is lazy-init + read-only for existing content.
-  await run({ action: 'list' })
-  assert.equal((await run({ action: 'read', file: 'handover' })).content, after.content)
-
-  // Short prefix resolves to the full id before file access.
-  const byShortId = await h.tool.execute({ targetSessionId: 'abcdef12', action: 'read', file: 'handover' }, h.exec)
-  assert.equal(byShortId.sessionId, id)
-  assert.equal(byShortId.exists, true)
-  // A guessed/nonexistent id fails immediately with a candidate, never a write.
-  await assert.rejects(
-    h.tool.execute({ targetSessionId: 'session-12345678-0000', action: 'list' }, h.exec),
-    error => /no session "session-12345678-0000" exists in any registered workspace\./.test(error.message)
-      && /Did you mean:/.test(error.message)
-      && /session-12345678-dead/.test(error.message))
-
-  // Path traversal ids/files are rejected.
-  await assert.rejects(
-    h.tool.execute({ targetSessionId: '../../etc/passwd', action: 'read', file: 'handover' }, h.exec),
-    /invalid targetSessionId/)
-  await assert.rejects(
-    h.tool.execute({ targetSessionId: 'session-../../etc/passwd', action: 'read', file: 'handover' }, h.exec),
-    /invalid targetSessionId/)
-  await assert.rejects(run({ action: 'read', file: '../../etc/passwd' }), /`file` must be "handover"/)
-  assert.throws(() => h.sessionFileLocation('C:/fake-ws', '../../etc/passwd', 'handover'),
-    /invalid targetSessionId/)
-  await assert.rejects(
-    h.tool.execute({ targetSessionId: 'session-12345678-dead', action: 'list' }, h.exec),
-    /not live/)
-})
-
-test('provisionSessionFiles creates only handover without overwriting existing content', async () => {
-  const h = sessionFileHarness()
-  const id = h.agent.session.id
   await h.provisionSessionFiles(h.agent)
   assert.equal(h.files.size, 1, 'only handover.md is provisioned')
   assert.equal([...h.files.keys()].some(key => key.endsWith('plan.md')), false, 'no plan.md is created')
-  assert.match(await h.readSessionMarkdown('C:/fake-ws', id, 'handover'), /^# 交接 — 测试会话/)
+  const handover = await h.readSessionMarkdown('C:/fake-ws', id, 'handover')
+  assert.match(handover, /^# 交接 — 测试会话/)
+  for (const heading of ['目标', '当前状态', '关键决策', '待办', '坑与失败尝试', '证据']) {
+    assert.match(handover, new RegExp(`^## ${heading}$`, 'm'), `handover heading ${heading}`)
+  }
   const handoverPath = [...h.files.keys()].find(key => key.endsWith('handover.md'))
   h.files.set(handoverPath, 'custom')
   await h.provisionSessionFiles(h.agent)
   assert.equal(await h.readSessionMarkdown('C:/fake-ws', id, 'handover'), 'custom',
     'existing handover content is never overwritten by provisioning')
+  assert.equal(await h.readSessionMarkdown('C:/fake-ws', 'session-12345678-dead', 'handover'), undefined,
+    'reading a missing handover is reported as undefined, not an error')
 })
 
 // Exercise the real butler_send tool + real session resolver against a fake
@@ -1296,7 +1464,7 @@ function briefLifecycleHarness() {
   }
   const ctx = { logger: { warn() {} } }
   const helpers = runInNewContext(
-    `${block}\n;({ inspectBriefTurnEvent, requeueDelivered, markDeliveredConsumed, requeueUnconfirmedOnRestart })`,
+    `${block}\n;({ inspectBriefTurnEvent, requeueDelivered, markDeliveredConsumed, archiveDeliveredBacklog })`,
     { outbox, ctx, MAX_ATTEMPTS: 3 })
   return { ...helpers, rows, outbox }
 }
@@ -1328,15 +1496,27 @@ test('a completed turn consumes delivered briefs; an aborted/disposed turn reque
   await h.requeueDelivered('session-t', 'session was disposed while delivered briefs were unconsumed')
   assert.equal(h.rows.get('msg-5').status, 'failed')
   assert.equal(h.rows.get('msg-5').failureReason, 'delivery lost when session went cold')
-  // Startup reconciliation re-arms tracked unconsumed deliveries, but not legacy rows.
+  // Startup backlog cleanup: delivered-but-unconsumed rows are archived, NEVER re-sent.
   h.rows.set('msg-6', { id: 'msg-6', targetSessionId: 'session-t', status: 'delivered',
-    deliveredAt: 5000, attempts: 1, lifecycleTracked: true })
+    deliveredAt: 5000, attempts: 1 })
   h.rows.set('msg-7', { id: 'msg-7', targetSessionId: 'session-t', status: 'delivered',
     deliveredAt: 5100, attempts: 1 })
-  await h.requeueUnconfirmedOnRestart()
-  assert.equal(h.rows.get('msg-6').status, 'pending')
-  assert.match(h.rows.get('msg-6').requeueReason, /restarted before delivery was confirmed consumed/)
-  assert.equal(h.rows.get('msg-7').status, 'delivered', 'legacy delivered records without the tracking marker are untouched')
+  h.rows.set('msg-8', { id: 'msg-8', targetSessionId: 'session-t', status: 'delivered',
+    deliveredAt: 5200, attempts: 1, consumedAt: 5300 })
+  h.rows.set('msg-9', { id: 'msg-9', targetSessionId: 'session-t', status: 'pending', attempts: 1 })
+  await h.archiveDeliveredBacklog()
+  for (const id of ['msg-6', 'msg-7']) {
+    assert.equal(h.rows.get(id).status, 'canceled', `${id} is archived, not pending`)
+    assert.match(h.rows.get(id).archivedReason, /never re-sent/)
+    assert.ok(Number.isFinite(h.rows.get(id).archivedAt))
+    assert.notEqual(h.rows.get(id).status, 'pending')
+  }
+  assert.equal(h.rows.get('msg-8').status, 'delivered', 'already-consumed row is left alone')
+  assert.equal(h.rows.get('msg-9').status, 'pending', 'genuinely pending row is left alone')
+  // Idempotent: a second cleanup is a no-op (no duplicate archive mutation).
+  const before = h.rows.get('msg-6')
+  await h.archiveDeliveredBacklog()
+  assert.equal(h.rows.get('msg-6'), before)
 })
 
 test('brief lifecycle hooks are wired and cold delivery failures are readable', () => {
@@ -1347,6 +1527,12 @@ test('brief lifecycle hooks are wired and cold delivery failures are readable', 
   assert.match(index, /failureReason = unknownSession \? 'unknown session id' : 'cold target resume failed'/)
   assert.match(index, /SessionPersistenceNotFoundError/)
   assert.match(index, /earlierPending/)
+  assert.match(index, /archiveDeliveredBacklog\(\)/)
+  assert.match(index, /if \(message\.status === 'canceled'\) \{[\s\S]{0,200}RETENTION_MS[\s\S]{0,120}outbox\.delete/,
+    'archived backlog rows expire through the same retention cleanup')
+  assert.match(index, /status: 'canceled',\s*archivedAt: Date\.now\(\)/)
+  assert.doesNotMatch(index, /requeueUnconfirmedOnRestart/)
+  assert.doesNotMatch(index, /lifecycleTracked/)
   assert.match(index, /NOT consumed yet/)
   assert.match(index, /butler is resuming the cold target now/)
   assert.match(index, /the butler actively resumes cold targets \(load only, no turn\) to deliver them/)
@@ -1464,7 +1650,7 @@ test('cold-session helper is read-only, archived-excluding and truncated', () =>
   assert.match(reportBlock, /\.\.\. and \$\{cold\.omitted\} more/)
 })
 
-test('butler_report shows handover status, butler_send can attach handover, and sessions auto-provision', () => {
+test('butler_report shows handover status, sessions auto-provision, and handover is plain markdown', () => {
   const index = read('index.js')
   assert.match(index, /handoverStatusSummary\(/)
   assert.match(index, /readSessionMarkdown\(workspace, agent\.session\.id, 'handover'\)/)
@@ -1472,14 +1658,11 @@ test('butler_report shows handover status, butler_send can attach handover, and 
   assert.match(index, /handoverSummary = '—'/)
   const sendStart = index.indexOf("name: 'butler_send'")
   const sendBody = index.slice(sendStart, index.indexOf("name: 'butler_models'", sendStart))
-  assert.match(sendBody, /attachHandover: \{/)
-  assert.match(sendBody, /readSessionMarkdown\(workspace, targetSessionId, 'handover'\)/)
-  assert.match(sendBody, /handover\.length > 4000/)
-  assert.match(sendBody, /handoverAttached/)
+  assert.doesNotMatch(sendBody, /attachHandover|handoverAttached/, 'attachHandover was removed')
   assert.match(index, /void provisionSessionFiles\(agent\)/)
   assert.match(index, /const provisionSessionFiles = async \(agent\) => \{/)
-  assert.match(index, /exec\.name !== 'butler_session_files'/)
-  assert.match(index, /offSessionFiles\(\)/)
+  assert.doesNotMatch(index, /name: 'butler_session_files'/)
+  assert.doesNotMatch(index, /offSessionFiles\(\)/)
 })
 
 test('plan.md is retired across the plugin: only handover is a session file', () => {
@@ -1487,16 +1670,15 @@ test('plan.md is retired across the plugin: only handover is a session file', ()
   const logic = read('logic.js')
   assert.match(logic, /SESSION_FILES = Object\.freeze\(\['handover'\]\)/)
   assert.match(logic, /export function retiredPlanFileMessage\(\)/)
-  assert.match(logic, /plan_write.*session plans|session-level/)
-  assert.match(index, /file: \{\s*type: 'string',\s*enum: \['handover'\]/)
+  assert.match(logic, /project_plan_read\/project_plan_write\/project_plan_update/)
   assert.match(index, /retiredPlanFileMessage\(\)/)
   assert.match(index, /file === 'plan' \? retiredPlanFileMessage\(\)/)
-  assert.match(index, /ONE fixed per-session markdown file/)
   assert.doesNotMatch(index, /TWO fixed per-session markdown files/)
   assert.doesNotMatch(index, /`\.butler\/sessions\/<sid8>\/handover\.md` and `plan\.md`/)
   const reportStart = index.indexOf("name: 'butler_report'")
   const reportBlock = index.slice(reportStart, index.indexOf("name: 'butler_send'", reportStart))
   assert.doesNotMatch(reportBlock, /plan\.md/, 'butler_report does not read plan.md')
+  assert.doesNotMatch(reportBlock, /planKeeperSessions|ownPlan/, 'session plans are gone from the report')
 })
 
 test('toolRepairRefusal guards self-repair, running sessions and healthy targets', async () => {

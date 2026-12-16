@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-butler",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Super Butler: global progress reports, cross-session brief delivery, and model-failure alerts above project leads.",
+  "description": "Super Butler: global progress reports, cross-session brief delivery, and model-failure alerts above project leads. Butler tools are hidden from non-butler sessions.",
   "type": "module",
   "exports": {
     ".": "./index.js",
