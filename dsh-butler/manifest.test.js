@@ -7,6 +7,7 @@ import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { runInNewContext } from 'node:vm'
+import { zstdCompressSync } from 'node:zlib'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, credentialState,
@@ -14,7 +15,9 @@ import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, c
   sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
   resolveSessionReference, formatSessionReferenceError,
   buildColdSessionRows, sessionTitleFromSummary, sessionTitleText, retiredPlanFileMessage,
-  subagentModelSwitchProblem, butlerIdentityDecision, isVerifiedForkOf } from './logic.js'
+  subagentModelSwitchProblem, butlerIdentityDecision, isVerifiedForkOf,
+  decodeSessionLogFrames, selectAssistantReplies, clipReplyText, LARGE_REPLY_CHARS,
+  SESSION_LOG_FILE } from './logic.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -179,13 +182,174 @@ test('non-butler agents get butler tools hidden with agent-scoped tools.restrict
   assert.equal(warns.length, 0)
 })
 
+test('memory sentinel watches free physical memory and warns the butler once per episode', () => {
+  const index = read('index.js')
+  const logic = read('logic.js')
+  // Config surface: on by default, threshold and interval are bounded.
+  assert.match(index, /memoryWatch: z\.boolean\(\)\.default\(true\)/)
+  assert.match(index, /memoryWatchFreeMb: z\.number\(\)\.min\(64\)\.default\(1024\)/)
+  assert.match(index, /memoryWatchIntervalMs: z\.number\(\)\.min\(5000\)\.default\(60000\)/)
+  assert.match(index, /import \{ homedir, freemem, totalmem \} from 'node:os'/)
+  // Pure helpers live in logic.js and are imported by the entry.
+  assert.match(logic, /export function memoryPressureProblem\(/)
+  assert.match(logic, /export function memoryAlertDue\(/)
+  assert.match(index, /memoryPressureProblem, memoryAlertDue/)
+  // Wiring: a timer checks pressure, logs, and queues one deduped alert.
+  const start = index.indexOf('// ---- System memory sentinel ----')
+  const end = index.indexOf('// Warmed-session lifecycle', start)
+  assert.ok(start > 0 && end > start, 'memory sentinel block present')
+  const block = index.slice(start, end)
+  assert.match(block, /ctx\.timer\.interval\(/)
+  assert.match(block, /freePhysicalBytes: freemem\(\)/)
+  assert.match(block, /totalBytes: totalmem\(\)/)
+  assert.match(block, /thresholdMb: config\.memoryWatchFreeMb/)
+  assert.match(block, /if \(!memoryAlertDue\(memoryAlertState, now\)\) return/)
+  assert.match(block, /await queueToButler\('butler:memory-watch', memoryAlertText\(problem\)\)/)
+  assert.match(block, /memoryAlertState = \{ alerted: true, at: now \}/)
+  assert.match(block, /if \(config\.memoryWatch\)/)
+  assert.match(block, /mem-watch\.ps1/, 'the alert points at the diagnostic script')
+  assert.match(block, /先不要重启 DSH/)
+  assert.match(block, /python\.exe/)
+})
+
+// Exercise the REAL butler_read_reply tool block against an in-memory session
+// log tree (multi-frame zstd), including both directory spellings.
+function readReplyHarness({ sessionId, title = '被派发的会话', logAt = 'session-prefixed', events }) {
+  const index = read('index.js')
+  const start = index.indexOf('    const sessionLogRoot = () => {')
+  const end = index.indexOf('    const offModels = ctx.tools.register(', start)
+  assert.ok(start > 0 && end > start, 'butler_read_reply block present')
+  const block = index.slice(start, end)
+  const bare = sessionId.replace(/^session-/, '')
+  const dirName = logAt === 'bare' ? bare : sessionId
+  const logPath = path.join('C:\\fakehome', '.dsh', 'sessions', '--fake-ws--', dirName, SESSION_LOG_FILE)
+  const buffer = Buffer.concat([
+    zstdCompressSync(Buffer.from(events.map(event => JSON.stringify(event)).join('\n') + '\n')),
+    zstdCompressSync(Buffer.from(JSON.stringify({ type: 'turn/end', seq: 99, time: 9_999 }).concat('\n'))),
+  ])
+  const files = new Map([[logPath, buffer]])
+  const enoent = (p) => { const error = new Error(`ENOENT: ${p}`); error.code = 'ENOENT'; return error }
+  const sandbox = {
+    path, Buffer,
+    homedir: () => 'C:/fakehome',
+    process: { env: {} },
+    readFile: async (p) => { if (!files.has(p)) throw enoent(p); return files.get(p) },
+    readdir: async () => [{ name: '--fake-ws--', isDirectory: () => true }],
+    stat: async (p) => {
+      if (!files.has(p)) throw enoent(p)
+      return { isFile: () => true, size: files.get(p).length }
+    },
+    defineTool: candidate => candidate,
+    ctx: { tools: { register: candidate => candidate }, logger: { warn() {} } },
+    SESSION_LOG_FILE, decodeSessionLogFrames, selectAssistantReplies, clipReplyText, LARGE_REPLY_CHARS,
+    sessionTitleOf: () => title,
+    resolveTargetSession: async (input) => {
+      const value = String(input).replace(/^session-/, '')
+      const fullBare = sessionId.replace(/^session-/, '')
+      if (!fullBare.startsWith(value)) {
+        const error = new Error(`no session "${input}" exists in any registered workspace. Did you mean: ${sessionId}`)
+        throw error
+      }
+      return { requestedSessionId: input, sessionId, session: { id: sessionId }, resolvedFrom: input, liveAgent: undefined }
+    },
+  }
+  const { tool } = runInNewContext(`${block}\n;({ tool: offReadReply })`, sandbox)
+  return { tool, sessionId, logPath, files }
+}
+
+const REPLY_EVENTS = [
+  { type: 'user/message', seq: 1, time: 1_000, data: { content: [{ type: 'text', text: 'please verify' }] } },
+  { type: 'assistant/message', seq: 2, time: 1_500, data: { turn: 3, message: { content: [
+    { type: 'text', text: '上一轮的简短回答。' },
+  ] } } },
+  { type: 'assistant/message', seq: 3, time: 2_000, data: { turn: 4, message: { content: [
+    { type: 'text', text: '第一段结论：AWP 枪栓时序正确。' },
+    { type: 'text', text: '第二段方案：保持 24fps 基线，不改 clamp。' },
+  ] } } },
+  { type: 'assistant/message', seq: 4, time: 3_000, data: { turn: 5, message: { content: [
+    { type: 'tool-call', name: 'pwsh', arguments: '{}' },
+  ] } } },
+]
+
+test('butler_read_reply returns the full final text, skipping tool-only steps', async () => {
+  const h = readReplyHarness({ sessionId: 'session-abcdef12-1111-2222-3333-444455556666', events: REPLY_EVENTS })
+  // Prefix resolution (8-char short id) is the normal butler input.
+  const value = await h.tool.execute({ targetSessionId: 'abcdef12' }, {})
+  assert.equal(value.targetSessionId, 'session-abcdef12-1111-2222-3333-444455556666')
+  assert.equal(value.title, '被派发的会话')
+  assert.equal(value.count, 1)
+  assert.equal(value.turn, 4)
+  assert.equal(value.truncated, false)
+  assert.equal(value.skippedNoText, 1, 'the newest tool-only assistant step is reported')
+  assert.match(value.text, /第一段结论/)
+  assert.match(value.text, /第二段方案/, 'every text part of the reply is kept')
+  assert.equal(value.chars, '第一段结论：AWP 枪栓时序正确。\n第二段方案：保持 24fps 基线，不改 clamp。'.length)
+  assert.equal(value.iso, new Date(2_000).toISOString())
+  assert.equal(typeof value.local, 'string')
+  assert.equal(value.logFile, h.logPath)
+  // Whole-text render: no 120/300/2500-char preview truncation.
+  assert.equal(h.tool.output.render({}, value)[0].text.includes(value.text), true)
+
+  // Explicit budget truncates with a marker and reports the original length.
+  const clipped = await h.tool.execute({ targetSessionId: 'abcdef12', maxChars: 8 }, {})
+  assert.equal(clipped.truncated, true)
+  assert.match(clipped.text, /已截断：原文 \d+ 字符/)
+  assert.equal(clipped.chars, value.chars)
+
+  // lastN returns multiple replies in chronological order.
+  const two = await h.tool.execute({ targetSessionId: 'abcdef12', lastN: 2 }, {})
+  assert.equal(two.count, 2)
+  assert.equal(two.replies.length, 2)
+  assert.match(two.replies[0].text, /上一轮的简短回答/)
+  assert.match(two.replies[1].text, /第一段结论/)
+  // The older reply is returned even though the newest assistant step was tool-only.
+  assert.equal(two.replies[0].time, 1_500)
+  assert.equal(two.replies[1].time, 2_000)
+})
+
+test('butler_read_reply finds logs under both directory spellings and fails clearly otherwise', async () => {
+  const bare = readReplyHarness({ sessionId: 'session-abcdef12-1111-2222-3333-444455556666', events: REPLY_EVENTS, logAt: 'bare' })
+  const value = await bare.tool.execute({ targetSessionId: 'abcdef12' }, {})
+  assert.equal(value.logFile, bare.logPath)
+  assert.ok(value.logFile.includes(`${path.sep}abcdef12-1111-2222-3333-444455556666${path.sep}`), value.logFile)
+
+  const missingLog = readReplyHarness({ sessionId: 'session-abcdef12-1111-2222-3333-444455556666', events: REPLY_EVENTS })
+  missingLog.files.clear()
+  await assert.rejects(
+    missingLog.tool.execute({ targetSessionId: 'abcdef12' }, {}),
+    /no raw session log found/,
+  )
+  // Unknown session keeps the existing resolver's candidate message.
+  await assert.rejects(
+    missingLog.tool.execute({ targetSessionId: 'deadbeef' }, {}),
+    /no session "deadbeef" exists in any registered workspace\. Did you mean: session-abcdef12/,
+  )
+})
+
+test('butler_read_reply is butler-only: listed in the tool set and the guard', () => {
+  const index = read('index.js')
+  const namesBlock = index.slice(index.indexOf('const BUTLER_TOOL_NAMES'), index.indexOf('const outboxRecordSchema'))
+  assert.match(namesBlock, /'butler_read_reply'/)
+  assert.match(index, /name: 'butler_read_reply'/)
+  assert.match(index, /restricted to the registered butler/i)
+  // Visibility uses the one list; the guard denies anything not in it.
+  assert.match(index, /!BUTLER_TOOL_NAMES\.includes\(exec\.name\)/)
+  assert.match(index, /offReadReply\(\)/)
+  const readme = read('README.md')
+  assert.match(readme, /butler_read_reply/)
+  const zh = JSON.parse(read('locale/zh.json')).meta.description
+  const en = JSON.parse(read('locale/en.json')).meta.description
+  assert.match(zh, /butler_read_reply/)
+  assert.match(en, /butler_read_reply/)
+})
+
 test('plugin_manager mutations are blocked for agents after the reload-hang incident', () => {
   const index = read('index.js')
   const guardStart = index.indexOf('ctx.tools.guard(')
   const guard = index.slice(guardStart, guardStart + 1000)
   assert.match(guard, /exec\.name === 'plugin_manager' && exec\.agent/)
   assert.match(guard, /pluginManagerGuardReason\(exec\.arguments\?\.action\)/)
-  assert.match(index, /pluginManagerGuardReason[\s\S]{0,250}from '\.\/logic\.js'/)
+  assert.match(index, /pluginManagerGuardReason[\s\S]{0,1200}from '\.\/logic\.js'/)
   const logic = read('logic.js')
   assert.match(logic, /export function pluginManagerGuardReason\(action\)/)
   assert.match(logic, /插件重载交给用户（Plugins 页面或重启）/)

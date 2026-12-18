@@ -4,9 +4,11 @@
 
 ## 功能
 
-- **登记（无工具，仅命令）**：管家身份**只能**由用户在目标会话输入 `/butler` 建立或接管；模型侧**没有** `butler_register` 工具，任何会话都无法自封或抢占。接管时会向被顶替的旧管家投递一条 `[Butler handover]` 通知，说明其权限已失效、不要重新登记。官方 fork 会保留源会话 live：若注册管家仍是 live，但调用方是**已校验的 seed-fork**（`isSeeded` + 继承事件前缀指纹匹配），管家身份会自动迁移到该 fork（旧管家 live 也不阻塞）；普通同工作区会话仍会被拒绝，防止身份抢占事故复发。**工具可见性**：`ctx.tools.register` 是全局注册，因此插件对**非管家会话**用 agent 作用域的 `tools.restrict({ deny })` 隐藏全部 15 个 `butler_*` 工具（与当前已注册名字取交集，容忍注册顺序或局部缺名）；`/butler` 登记 / 身份迁移时对相应会话解除，原管家若仍存活则重新隐藏；guard 仍保留为执行期兜底。所以普通会话的请求 schema 里不再出现管家工具。
+- **登记（无工具，仅命令）**：管家身份**只能**由用户在目标会话输入 `/butler` 建立或接管；模型侧**没有** `butler_register` 工具，任何会话都无法自封或抢占。接管时会向被顶替的旧管家投递一条 `[Butler handover]` 通知，说明其权限已失效、不要重新登记。官方 fork 会保留源会话 live：若注册管家仍是 live，但调用方是**已校验的 seed-fork**（`isSeeded` + 继承事件前缀指纹匹配），管家身份会自动迁移到该 fork（旧管家 live 也不阻塞）；普通同工作区会话仍会被拒绝，防止身份抢占事故复发。**工具可见性**：`ctx.tools.register` 是全局注册，因此插件对**非管家会话**用 agent 作用域的 `tools.restrict({ deny })` 隐藏全部 16 个 `butler_*` 工具（与当前已注册名字取交集，容忍注册顺序或局部缺名）；`/butler` 登记 / 身份迁移时对相应会话解除，原管家若仍存活则重新隐藏；guard 仍保留为执行期兜底。所以普通会话的请求 schema 里不再出现管家工具。
 - `butler_report`：全局进展汇总 —— 所有工作区项目计划（读 plan-keeper 的 `plan_keeper` 存储域）、存活会话及状态、健康标记、发件箱待投递/失败消息，以及只读的 **Cold sessions** 小节。**仅限登记管家会话调用**（guard 硬拒绝）。每个 live 会话附一行 `handover: <当前状态摘要>`（读取该会话的 `.butler/sessions/<sid8>/handover.md` 的「当前状态」段；没有文件或内容为空时显示 `—`）。Cold sessions 用官方 `sessionQuery.listSessions()` 判定 persisted 且无 live Agent 的普通会话（跨全部 workspace），用官方 `sessionController.list()` 提供标题与最后活动时间；按最后活动倒序、每行 `短id  工作区目录名  标题  相对时间`，排除 `workspaceRegistry.archivedSessionIds`，超过 20 条写 `... and N more`，没有冷会话时省略整个小节；只读，不唤醒任何会话。
 - `butler_send`：把**自包含简报**投递给任意会话（不限子代理树）。**仅限登记管家会话调用**。`targetSessionId` 接受完整 id 或唯一前缀（例如 8 位短 id）；投递前通过官方 `sessionQuery`/`sessionPersistence`/`workspaceRegistry` 索引校验会话必须存在（live 或 cold 持久化）：不存在→立即报错并给出候选，歧义前缀→报错列候选，**绝不把猜错的 id 写进 outbox**。持久发件箱 + 两阶段投递：先持久化投递意图，再 steer（目标存活时秒级入队、在其下一步骤边界进入上下文；冷会话会先 resume 仅加载再投递），再持久化结果。崩溃恢复为至少一次投递，**重试上限 3 次**后标记 failed；消息前缀带短 id（`[Butler brief #xxxxxxxx]`）供接收方去重。**`delivered` = 已投入对方收件箱，不等于已消费/已执行**；返回文案明确写 `NOT consumed yet`，冷目标会明确说明「butler is resuming the cold target now」（管家主动 resume，不需要用户手动打开会话）。只有目标轮次**完成**（`turn/end completed/max-tokens`）才标记 `consumedAt`；若轮次中止或会话转 cold 时 brief 尚未消费，会转回 `pending` 重投（尝试上限后标 failed 并记录 `failureReason`/`failureDetail`，可读如 `unknown session id`）。**插件重启不会重投 `delivered` 记录**（2026-12-15 回滚：启动重投曾在一次重启中重发 16 条消息）。启动时 `archiveDeliveredBacklog()` 会把所有 `delivered` 且 `consumedAt` 为空的积压记录一次性标为 `canceled`（`archivedAt`/`archivedReason`，幂等），之后不再出现在活跃计数或投递队列里；7 天后按已取消记录清理。已投递记录保留 7 天。（`attachHandover` 选项已移除，真实使用 0 次。）所有其他接受 `targetSessionId`/会话 id 的 `butler_*` 工具也使用同一套存在性校验与前缀解析。
+- `butler_read_reply`：**读被派发会话的最终回答正文** —— 从该会话的 raw log（`.dsh/sessions/<workspace>/<session>/session.v4.jsonl.zstd`，多帧 zstd）里倒序找 `assistant/message` 中**含文本**的消息，返回全文。`targetSessionId` 复用完整 id/唯一前缀解析与存在性校验；`lastN` 默认 1（最多 20）；`maxChars` **默认 0 = 不截断**，只有显式给正值才截断并明确标注「已截断：原文 N 字符」。最后一条 assistant 消息只有 tool-call（无文本）时会继续往前找，并报告跳过的条数（`skippedNoText`）；返回 `turn`/`time`（ISO + 本地时间）/`chars`/`truncated`/`text`/`title`/`logFile`/`sizeBytes`，超过 200,000 字符的消息照常返回并标 `large`。只读、不唤醒目标。解析规则：目录名带不带 `session-` 前缀都能找到；支持 `DSH_HOME` 覆盖；找不到 log 或没有文本回答时给出明确错误。仅限登记管家。
+- **系统内存哨兵**：每 `memoryWatchIntervalMs`（默认 60 秒）读取一次可用物理内存；低于 `memoryWatchFreeMb`（默认 1024 MB）时向登记管家发一条**去重告警**（同一 episode 最多每 30 分钟一次，内存恢复后重新武装）。背景：2026-12-18 13:56 桌面端渲染进程 OOM 并非 DSH 自身堆失控——Windows 事件 2004 记录外部 `python.exe` 占用 28.2 GB 提交内存，renderer 仅约 601 MB 被挤死；主机侧插件读不到 renderer 堆与提交内存，故用可用物理内存作为最廉价的代理信号。告警文本会指向工作区只读诊断脚本 `.butler/tools/mem-watch.ps1`（打印提交占用/上限、页面文件、Top 私用内存进程及其父进程是否存活）。
 - **健康哨兵（持久化）**：观察模型请求失败等事件，计数与停滞基线落盘（重启不丢）。同一会话连续 N 次模型错误（默认 3）→ 告警管家；同时监听 `turn/end`（`reason.kind=error`）和 `assistant/attempt` 的流错误 finish chunk，补齐不经过 `agent/request-error` 的 `PI_AI_ERROR` 等中断告警；按 turn 去重、连续失败 turn 逐个告警，并区分上游流中断/服务端 500/缺凭据/不支持的模型名。**长轮次提醒**：一个会话的**当前轮**运行超过 stallMinutes（默认 15）→ 向管家发一条**提醒（非命令）**，提示先查进展迹象再判断，**不得仅因超时要求目标会话停工或收轮**（每轮只提醒一次，新轮次重新武装）。计时基准是**本轮开始时间**，会话从空闲转为运行时重置 —— 轮次之间的空闲时间不会被误算成运行时长。
 - `butler_models`：**显示每个存活会话的代理名、状态、工作区、当前模型（provider/model）与思考强度** —— 弥补官方子代理目录不显示模型的缺口。仅限登记管家。
 - `butler_set_model`：**切换任意存活会话（lead/worker/管家自己）的模型与思考强度**。路由经 LLM 目录校验（provider 注册、model 可解析、effort 在目录内）；切换持久化、**从目标下一步骤生效**（运行中的步骤保持原模型）。省略 effort = 适配器默认（不继承旧值）。**子代理保护**：若目标是 subagent，切前读取其 `subagent/model-selection-policy` 投影（`allowedModels`）与 `subagent/descriptor` 的 `agentProvider/agentModel`；请求路由不在 `allowedModels` 内，或 descriptor 路由已不在 `allowedModels` 内时**拒绝切换**（原因：冷 resume 会 `NOT_RESUMABLE`，而 policy 投影与 descriptor 都是 first-wins，追加事件无法修复）。此时请改用允许的路由或重建子代理；设置里新增路由只影响新会话。仅限登记管家。
@@ -65,6 +67,9 @@
 | `questionAnswerRules` | `[]` | 规则快通道：匹配精确 session/question/answer 时零等待代答 |
 | `questionAnswerTimeoutMs` | `90000` | 最长等待管家回答的毫秒数（1,000–120,000）；到期交回原 UI 路径 |
 | `questionDeferToButler` | `true` | 规则未命中的普通提问默认挂起交给登记管家动态判断（owner 授权覆盖提问卡这一项） |
+| `memoryWatch` | `true` | **系统内存哨兵**：可用物理内存低于阈值时向管家发一条告警（渲染进程 OOM 前预警） |
+| `memoryWatchFreeMb` | `1024` | 触发告警的可用物理内存阈值（MB，≥64） |
+| `memoryWatchIntervalMs` | `60000` | 内存检查间隔（毫秒，≥5000） |
 
 配置入口：插件管理页本插件条目的配置表单，或 profile 的 `cordis.patch.yml` 中 `butler` 行。
 
@@ -96,7 +101,7 @@
 - `butler_report` 的会话行会标注「工作区与其他会话共享」；会话级计划层已移除，不再有「该会话自己的计划目标」。
 - 冷会话的简报会在投递轮由插件 `ctx.agents.resume()` 仅加载（不跑轮次、不调模型）后投递；resume 得到的 handle 保存在 `warmed` 中直到插件卸载，失败/卸载时释放，避免会话反复出现又消失。
 - **冷会话侧栏可见性是官方客户端缺陷（非本插件造成）**：Host 的 `session.list`/`sessionQuery` 包含 cold 持久化会话，但官方 `dsh-api-session-controller` 在 `session/disposed` 时发出 `api-session/removed`，其 client manager 对非 subagent 直接移除列表行，而不是降级为 `agentAvailable:false`；因此会话转 cold（或 warmed handle 被释放）后可能从侧栏消失，直到下一次完整 list 刷新/重新 added。详见本会话 handover 的证据与源码行号。
-- 15 个 `butler_*` 工具对非管家会话在 schema 层就不可见（agent 作用域 `tools.restrict`），并由 guard 硬限定登记管家（含身份迁移规则）；**登记只能由用户 `/butler` 完成**（无模型侧登记工具）。
+- 16 个 `butler_*` 工具对非管家会话在 schema 层就不可见（agent 作用域 `tools.restrict`），并由 guard 硬限定登记管家（含身份迁移规则）；**登记只能由用户 `/butler` 完成**（无模型侧登记工具）。
 - 所有接受会话 id 的 `butler_*` 工具都会先解析（完整 id/唯一前缀）并确认会话存在（live 或持久化）；不存在的 id 立即报错并给出候选，歧义前缀列出候选。解析数据优先来自官方 `sessionQuery.listSessions`，回退 `sessionPersistence`、`workspaceRegistry` 与 live agents。
 - 模型切换仅对**存活**会话有效（冷会话先打开再切）；从目标下一步骤生效，运行中的步骤不变；省略思考强度=适配器默认，不继承旧值。
 - 官方子代理目录 UI 本身仍不显示模型（本插件通过 butler_models/汇报提供该信息；目录行内显示需另行 UI 扩展）。
