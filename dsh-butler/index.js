@@ -14,21 +14,22 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { mkdir, readFile, writeFile, readdir, stat } from 'node:fs/promises'
+import { homedir, freemem, totalmem } from 'node:os'
 import path from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, observeStatus, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert, toolRepairRefusal, formatToolRepairResult,
+import { truncate, countStatuses, formatRoute, shouldPruneHealth, observeStatus, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert, toolRepairRefusal, formatToolRepairResult, memoryPressureProblem, memoryAlertDue,
   errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer,
   credentialFailure, credentialState, modelErrorFromEvent, TOOL_CONVENTIONS_SECTION,
   SESSION_FILES, sessionShortId, sessionFileSkeleton, handoverStatusSummary,
   pluginManagerGuardReason, resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
   buildColdSessionRows, sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage,
-  subagentModelSwitchProblem } from './logic.js'
+  subagentModelSwitchProblem, SESSION_LOG_FILE, decodeSessionLogFrames, selectAssistantReplies,
+  clipReplyText, LARGE_REPLY_CHARS } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -64,6 +65,12 @@ export const Config = z.object({
   questionAnswerTimeoutMs: z.number().min(1000).max(120000).default(90000),
   /** Owner 授权：规则未命中时把普通提问挂起交给登记管家动态决定；默认开启。 */
   questionDeferToButler: z.boolean().default(true),
+  /** Warn the butler when free physical memory drops under the threshold (renderer-OOM sentinel). */
+  memoryWatch: z.boolean().default(true),
+  /** Free physical memory (MB) below which the memory warning fires. */
+  memoryWatchFreeMb: z.number().min(64).default(1024),
+  /** Interval (ms) between memory checks; keeps the sentinel near-zero cost. */
+  memoryWatchIntervalMs: z.number().min(5000).default(60000),
 })
 
 const MAX_BRIEF = 8000
@@ -78,7 +85,7 @@ const BUTLER_TOOL_NAMES = Object.freeze([
   'butler_report', 'butler_send', 'butler_models', 'butler_set_model', 'butler_set_team',
   'butler_new_session', 'butler_archive_session', 'butler_restore_session', 'butler_list_archived',
   'butler_delete_workspace', 'butler_answer_question', 'butler_compact', 'butler_repair_tools',
-  'butler_tool_diagnose', 'butler_goal',
+  'butler_tool_diagnose', 'butler_goal', 'butler_read_reply',
 ])
 
 const outboxRecordSchema = zod.object({
@@ -1261,6 +1268,192 @@ export async function apply(ctx, config) {
             ? 'queued — the brief enters the target\'s context at its next step boundary and is marked consumed only when that turn completes. NOT consumed yet.'
             : 'queued — butler is resuming the cold target now; the brief enters its context at the target\'s next step boundary and is marked consumed only when that turn completes. NOT consumed yet.',
         }
+      },
+    }))
+    // Raw session logs are the only place an assistant's FINAL answer exists in
+    // full: butler_report shows status/handover, and turn outlines are ~120-char
+    // previews. This tool returns the real text, untruncated by default.
+    const sessionLogRoot = () => {
+      const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim().length > 0
+        ? process.env.DSH_HOME.trim()
+        : path.join(homedir(), '.dsh')
+      return path.join(home, 'sessions')
+    }
+    const findSessionLog = async (sessionId) => {
+      const root = sessionLogRoot()
+      const bare = String(sessionId).replace(/^session-/, '')
+      // Directory names are written both with and without the `session-` prefix
+      // across DSH versions, so accept every spelling of the same id.
+      const names = [...new Set([sessionId, bare, `session-${bare}`])]
+      let workspaces
+      try {
+        workspaces = await readdir(root, { withFileTypes: true })
+      } catch {
+        return undefined
+      }
+      for (const workspace of workspaces) {
+        if (!workspace.isDirectory()) continue
+        for (const name of names) {
+          const candidate = path.join(root, workspace.name, name, SESSION_LOG_FILE)
+          try {
+            const info = await stat(candidate)
+            if (info.isFile()) return { path: candidate, size: info.size, workspace: workspace.name }
+          } catch {
+            // Try the next spelling; a missing log is reported by the caller.
+          }
+        }
+      }
+      return undefined
+    }
+    const offReadReply = ctx.tools.register(defineTool({
+      name: 'butler_read_reply',
+      description: 'Read the FINAL assistant reply text of ANOTHER session from its raw session log. '
+        + 'Use this instead of turn outlines or handover summaries when you need the actual answer body: '
+        + 'butler_report only shows status, and a turn outline is a ~120-character preview. '
+        + 'Returns the newest assistant message that contains TEXT; assistant messages that only call tools '
+        + 'are skipped (the skip count is reported). The full text is returned UNTRUNCATED by default '
+        + '(maxChars 0); pass a positive maxChars to cut it, and the value then says so explicitly. '
+        + 'Restricted to the registered butler session. targetSessionId accepts a full id or a unique prefix; '
+        + 'unknown/ambiguous ids are rejected with candidates. Reading never resumes or wakes the target.',
+      parameters: {
+        targetSessionId: {
+          type: 'string',
+          required: true,
+          description: 'Full session id or unique prefix (8-character short id is enough when unique).',
+        },
+        lastN: {
+          type: 'integer',
+          description: 'How many of the newest text replies to return, newest last. Default 1.',
+        },
+        maxChars: {
+          type: 'integer',
+          description: 'Character budget per reply. 0 (default) returns the complete text and never truncates; '
+            + 'a positive value truncates with an explicit "已截断" marker naming the original length.',
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            targetSessionId: { type: 'string', required: true },
+            title: { type: 'string' },
+            logFile: { type: 'string', required: true },
+            sizeBytes: { type: 'integer' },
+            skippedNoText: { type: 'integer', required: true },
+            count: { type: 'integer', required: true },
+            turn: { type: 'integer' },
+            time: { type: 'number' },
+            iso: { type: 'string' },
+            local: { type: 'string' },
+            chars: { type: 'integer' },
+            truncated: { type: 'boolean' },
+            large: { type: 'boolean' },
+            text: { type: 'string' },
+            replies: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  turn: { type: 'integer' },
+                  time: { type: 'number' },
+                  iso: { type: 'string' },
+                  local: { type: 'string' },
+                  chars: { type: 'integer', required: true },
+                  truncated: { type: 'boolean', required: true },
+                  large: { type: 'boolean' },
+                  text: { type: 'string', required: true },
+                },
+              },
+            },
+          },
+        },
+        render: (_args, value) => {
+          const head = (reply) => `# ${value.title ? `${value.title} — ` : ''}${value.targetSessionId}\n`
+            + `turn ${reply.turn ?? '?'} · ${reply.iso ?? '?'} (${reply.local ?? '?'}) · `
+            + `${reply.chars} chars${reply.truncated ? ' · TRUNCATED' : ''}${reply.large ? ' · LARGE' : ''}`
+          if (value.count <= 1) {
+            const reply = value.replies?.[0] ?? value
+            return [{
+              type: 'text',
+              text: `${head(reply)}\n`
+                + (value.skippedNoText > 0 ? `(skipped ${value.skippedNoText} tool-only assistant message(s))\n` : '')
+                + '\n' + String(reply.text ?? ''),
+            }]
+          }
+          return [{
+            type: 'text',
+            text: value.replies.map(reply => `${head(reply)}\n\n${reply.text}`).join('\n\n---\n\n')
+              + (value.skippedNoText > 0 ? `\n\n(skipped ${value.skippedNoText} tool-only assistant message(s))` : ''),
+          }]
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args, exec) {
+        const requested = String(args.targetSessionId ?? '').trim()
+        if (!requested) throw new Error('`targetSessionId` must be a non-empty string')
+        const lastN = args.lastN === undefined ? 1 : Number(args.lastN)
+        if (!Number.isInteger(lastN) || lastN <= 0 || lastN > 20) {
+          throw new Error('`lastN` must be an integer between 1 and 20')
+        }
+        const maxChars = args.maxChars === undefined ? 0 : Number(args.maxChars)
+        if (!Number.isFinite(maxChars) || maxChars < 0) {
+          throw new Error('`maxChars` must be 0 (unlimited) or a positive integer')
+        }
+        const resolved = await resolveTargetSession(requested, { signal: exec.signal })
+        const targetSessionId = resolved.sessionId
+        const log = await findSessionLog(targetSessionId)
+        if (log === undefined) {
+          throw new Error(`no raw session log found for ${targetSessionId} `
+            + `(looked under ${sessionLogRoot()} for ${SESSION_LOG_FILE}); `
+            + 'the session may have been created by a different DSH_HOME')
+        }
+        let buffer
+        try {
+          buffer = await readFile(log.path)
+        } catch (error) {
+          throw new Error(`could not read the raw session log for ${targetSessionId}: ${error?.message ?? error}`)
+        }
+        const events = decodeSessionLogFrames(buffer)
+        const selected = selectAssistantReplies(events, { lastN })
+        if (selected.replies.length === 0) {
+          throw new Error(`no assistant text reply found in ${targetSessionId}: the log has `
+            + `${events.length} readable event(s), none with an assistant text message`)
+        }
+        const titleFromIndex = typeof resolved.session?.title === 'string' && resolved.session.title.trim().length > 0
+          ? resolved.session.title.trim()
+          : undefined
+        // sessionTitleOf falls back to the raw id; never surface that as a title.
+        const titleGuess = titleFromIndex === undefined ? sessionTitleOf(resolved.session) : undefined
+        const title = titleFromIndex
+          ?? (titleGuess && titleGuess !== targetSessionId ? titleGuess : undefined)
+        const replies = selected.replies.map((reply) => {
+          const clipped = clipReplyText(reply.text, maxChars)
+          return {
+            ...(reply.turn === undefined ? {} : { turn: reply.turn }),
+            ...(reply.time === undefined ? {} : { time: reply.time }),
+            ...(reply.time === undefined ? {} : {
+              iso: new Date(reply.time).toISOString(),
+              local: new Date(reply.time).toLocaleString(),
+            }),
+            chars: clipped.chars,
+            truncated: clipped.truncated,
+            ...(clipped.chars > LARGE_REPLY_CHARS ? { large: true } : {}),
+            text: clipped.text,
+          }
+        })
+        const value = {
+          targetSessionId,
+          ...(title === undefined ? {} : { title }),
+          logFile: log.path,
+          sizeBytes: log.size,
+          skippedNoText: selected.skippedNoText,
+          count: replies.length,
+          replies,
+        }
+        if (replies.length === 1) Object.assign(value, replies[0])
+        return value
       },
     }))
     const offModels = ctx.tools.register(defineTool({
@@ -2785,6 +2978,7 @@ export async function apply(ctx, config) {
     return () => {
       offReport()
       offSend()
+      offReadReply()
       offModels()
       offSetModel()
       offSetTeam()
@@ -3537,6 +3731,50 @@ export async function apply(ctx, config) {
       ctx.logger.warn('butler: delivery pass failed: %o', error)
     })
   }, config.deliveryIntervalMs))
+
+  // ---- System memory sentinel ----
+  // The 2026-12-18 renderer OOM was caused by an EXTERNAL process holding
+  // 28.2 GB of commit (Windows event 2004: python.exe), not by this app's heap;
+  // the renderer was killed for lack of system resources. The host plugin
+  // cannot read the renderer heap or the commit charge, so this watches free
+  // physical memory — the cheapest host-side proxy — and warns the butler
+  // before the next crash instead of after it.
+  let memoryAlertState
+  const memoryAlertText = (problem) => [
+    '⚠️ 系统内存告急（DSH 渲染进程可能被 OOM 杀掉）',
+    `可用物理内存 ${problem.freeMb} MB，低于阈值 ${problem.thresholdMb} MB`
+      + (problem.totalGb === undefined ? '' : `（共 ${problem.totalGb} GB）`),
+    '先不要重启 DSH：运行 `.butler/tools/mem-watch.ps1` 找出私用内存最大的进程',
+    '（常见是父进程已退出的 python.exe 等孤儿任务），结束泄漏进程即可恢复。',
+    '历史：2026-12-18 13:56 崩溃即由外部 python.exe 占用 28.2 GB 提交内存引起。',
+  ].join('\n')
+  const checkMemoryPressure = async () => {
+    const now = Date.now()
+    const problem = memoryPressureProblem({
+      freePhysicalBytes: freemem(),
+      totalBytes: totalmem(),
+      thresholdMb: config.memoryWatchFreeMb,
+    })
+    if (problem === undefined) {
+      // Healthy again: a later episode may alert immediately.
+      if (memoryAlertState?.alerted === true) {
+        memoryAlertState = { alerted: false, at: now }
+        ctx.logger.warn('butler: memory pressure cleared (free %d MB)', Math.round(freemem() / (1024 * 1024)))
+      }
+      return
+    }
+    if (!memoryAlertDue(memoryAlertState, now)) return
+    ctx.logger.warn('butler: low system memory: free %d MB (threshold %d MB)', problem.freeMb, problem.thresholdMb)
+    await queueToButler('butler:memory-watch', memoryAlertText(problem))
+    // Record only after the attempt, so a missing-butler episode is retried.
+    memoryAlertState = { alerted: true, at: now }
+  }
+  if (config.memoryWatch) {
+    ctx.effect(() => ctx.timer.interval(() => {
+      void checkMemoryPressure().catch(error =>
+        ctx.logger.warn('butler: memory check failed: %o', error))
+    }, config.memoryWatchIntervalMs))
+  }
 
   // Warmed-session lifecycle: the handles are retained so those sessions stay
   // live and visible in the sidebar. Release them when this plugin unloads so

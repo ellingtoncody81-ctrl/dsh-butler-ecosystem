@@ -4,10 +4,14 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { zstdCompressSync } from 'node:zlib'
 import {
   truncate, countStatuses, formatRoute,
   shouldPruneHealth, shouldPruneDelivered, deliveryDecision,
   observeStatus, runningTimeOf, stallDue, observeTurnStopping, stallNoticeDue,
+  memoryPressureProblem, memoryAlertDue,
+  decodeSessionLogFrames, assistantMessageText, selectAssistantReplies, clipReplyText,
+  LARGE_REPLY_CHARS, SESSION_LOG_FILE,
   workspaceDeleteProblem, butlerIdentityDecision,
   failureAdvice, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice,
   formatCompletionAlert, shortId,
@@ -363,6 +367,130 @@ test('formatRoute handles unset and effort', () => {
   assert.equal(formatRoute({}), '')
   assert.equal(formatRoute({ provider: 'qwen', model: 'max' }), 'qwen/max')
   assert.equal(formatRoute({ provider: 'a', model: 'gpt', reasoningEffort: 'xhigh' }), 'a/gpt@xhigh')
+})
+
+// ---- butler_read_reply: raw session log decoding and reply selection ----
+
+const logEvent = (value) => JSON.stringify(value)
+
+test('decodeSessionLogFrames reads concatenated zstd frames and skips a corrupt one', () => {
+  const frameA = zstdCompressSync(Buffer.from([
+    logEvent({ type: 'user/message', seq: 1, time: 1000, data: { content: [{ type: 'text', text: 'hi' }] } }),
+    logEvent({ type: 'assistant/message', seq: 2, time: 1100, data: { turn: 1, message: { content: [{ type: 'text', text: 'first answer' }] } } }),
+  ].join('\n') + '\n'))
+  const frameB = zstdCompressSync(Buffer.from([
+    logEvent({ type: 'assistant/message', seq: 3, time: 1200, data: { turn: 2, message: { content: [{ type: 'text', text: 'second answer' }] } } }),
+  ].join('\n') + '\n'))
+  const corrupt = Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01, 0x02])
+  const events = decodeSessionLogFrames(Buffer.concat([frameA, frameB, corrupt]))
+  assert.deepEqual(events.map(event => event.type), ['user/message', 'assistant/message', 'assistant/message'])
+  assert.equal(events[2].data.turn, 2)
+  // Non-buffer / empty input never throws.
+  assert.deepEqual(decodeSessionLogFrames(undefined), [])
+  assert.deepEqual(decodeSessionLogFrames(Buffer.alloc(0)), [])
+})
+
+test('assistantMessageText joins text parts and ignores tool-only messages', () => {
+  const textOnly = { type: 'assistant/message', data: { message: { content: [
+    { type: 'text', text: 'part one' }, { type: 'text', text: 'part two' },
+  ] } } }
+  assert.equal(assistantMessageText(textOnly), 'part one\npart two')
+  const toolOnly = { type: 'assistant/message', data: { message: { content: [
+    { type: 'tool-call', name: 'pwsh', arguments: '{}' },
+  ] } } }
+  assert.equal(assistantMessageText(toolOnly), '')
+  assert.equal(assistantMessageText({ type: 'user/message', data: {} }), '')
+  assert.equal(assistantMessageText(undefined), '')
+})
+
+test('selectAssistantReplies skips tool-only messages and returns newest replies in order', () => {
+  // The real shape: a turn ends on a tool-only assistant step, so the newest
+  // assistant message has no text and the reader must walk further back.
+  const events = [
+    { type: 'assistant/message', time: 100, data: { turn: 1, message: { content: [{ type: 'text', text: 'old answer' }] } } },
+    { type: 'assistant/message', time: 200, data: { turn: 2, message: { content: [{ type: 'tool-call', name: 'read' }] } } },
+    { type: 'assistant/message', time: 300, data: { turn: 2, message: { content: [{ type: 'text', text: 'middle answer' }] } } },
+    { type: 'assistant/message', time: 400, data: { turn: 3, message: { content: [{ type: 'tool-call', name: 'pwsh' }] } } },
+  ]
+  const latest = selectAssistantReplies(events, { lastN: 1 })
+  assert.equal(latest.replies.length, 1)
+  assert.equal(latest.replies[0].text, 'middle answer')
+  assert.equal(latest.replies[0].turn, 2)
+  assert.equal(latest.skippedNoText, 1, 'the newest tool-only step is counted as skipped')
+
+  const two = selectAssistantReplies(events, { lastN: 2 })
+  assert.deepEqual(two.replies.map(reply => reply.text), ['old answer', 'middle answer'])
+  assert.equal(two.skippedNoText, 2, 'every tool-only step in the scan window is counted')
+
+  // When the newest assistant message carries text, nothing is skipped.
+  const textLast = selectAssistantReplies([
+    { type: 'assistant/message', time: 100, data: { turn: 1, message: { content: [{ type: 'text', text: 'final answer' }] } } },
+  ], { lastN: 1 })
+  assert.equal(textLast.replies[0].text, 'final answer')
+  assert.equal(textLast.skippedNoText, 0)
+
+  // A log whose only assistant messages are tool calls yields no reply.
+  const toolOnly = events.filter(event => event.data.message.content[0].type === 'tool-call')
+  const none = selectAssistantReplies(toolOnly, { lastN: 1 })
+  assert.equal(none.replies.length, 0)
+  assert.equal(none.skippedNoText, toolOnly.length)
+  // lastN is clamped sanely rather than throwing on odd input.
+  assert.equal(selectAssistantReplies(events, { lastN: 0 }).replies.length, 1)
+  assert.equal(selectAssistantReplies([], { lastN: 3 }).replies.length, 0)
+})
+
+test('clipReplyText never truncates by default and marks an explicit cut', () => {
+  const text = 'x'.repeat(50)
+  const full = clipReplyText(text, 0)
+  assert.equal(full.text, text)
+  assert.equal(full.chars, 50)
+  assert.equal(full.truncated, false)
+  assert.equal(clipReplyText(text).truncated, false, 'undefined maxChars is unlimited')
+  assert.equal(clipReplyText(text, -5).truncated, false, 'negative budget is unlimited')
+  assert.equal(clipReplyText(text, Number.NaN).truncated, false)
+
+  const cut = clipReplyText(text, 10)
+  assert.equal(cut.truncated, true)
+  assert.equal(cut.chars, 50, 'chars reports the ORIGINAL length')
+  assert.match(cut.text, /^x{10}\n/)
+  assert.match(cut.text, /已截断：原文 50 字符/)
+  // Small replies are untouched even with a budget.
+  assert.equal(clipReplyText('short', 10).truncated, false)
+  assert.ok(LARGE_REPLY_CHARS >= 100_000)
+  assert.equal(SESSION_LOG_FILE, 'session.v4.jsonl.zstd')
+})
+
+test('memoryPressureProblem flags only a real free-physical shortfall', () => {
+  const GB = 1024 ** 3
+  // Healthy: above the threshold, no problem reported.
+  assert.equal(memoryPressureProblem({ freePhysicalBytes: 2 * GB, totalBytes: 16 * GB, thresholdMb: 1024 }), undefined)
+  assert.equal(memoryPressureProblem({ freePhysicalBytes: 1024 * 1024 * 1024, totalBytes: 16 * GB }), undefined)
+  // The 2026-12-18 crash shape: ~90 MB free out of 16 GB.
+  const problem = memoryPressureProblem({ freePhysicalBytes: 90 * 1024 ** 2, totalBytes: 16 * GB, thresholdMb: 1024 })
+  assert.equal(problem.freeMb, 90)
+  assert.equal(problem.thresholdMb, 1024)
+  assert.equal(problem.totalGb, 16)
+  // Missing/garbage input never raises a false alarm.
+  assert.equal(memoryPressureProblem(), undefined)
+  assert.equal(memoryPressureProblem({ freePhysicalBytes: undefined }), undefined)
+  assert.equal(memoryPressureProblem({ freePhysicalBytes: NaN }), undefined)
+  assert.equal(memoryPressureProblem({ freePhysicalBytes: -1 }), undefined)
+  assert.equal(memoryPressureProblem({ freePhysicalBytes: 10, thresholdMb: 0 }), undefined)
+  // A custom threshold is honoured, and totalBytes stays optional.
+  assert.equal(memoryPressureProblem({ freePhysicalBytes: 512 * 1024 ** 2, thresholdMb: 256 }), undefined)
+  const tight = memoryPressureProblem({ freePhysicalBytes: 100 * 1024 ** 2, thresholdMb: 512 })
+  assert.equal(tight.thresholdMb, 512)
+  assert.equal('totalGb' in tight, false)
+})
+
+test('memoryAlertDue: one alert per episode with a cooldown, rearmed on recovery', () => {
+  const now = 1_000_000
+  assert.equal(memoryAlertDue(undefined, now), true, 'first observation may alert')
+  assert.equal(memoryAlertDue({ alerted: false, at: 0 }, now), true, 'a cleared episode alerts immediately')
+  assert.equal(memoryAlertDue({ alerted: true, at: now - 60_000 }, now, 30 * 60_000), false, 'cooldown suppresses repeats')
+  assert.equal(memoryAlertDue({ alerted: true, at: now - 31 * 60_000 }, now, 30 * 60_000), true, 'cooldown expires')
+  assert.equal(memoryAlertDue({ alerted: true }, now), true, 'missing timestamp cannot suppress')
+  assert.equal(memoryAlertDue({ alerted: true, at: now - 1000 }, now, 0), true, 'zero cooldown permits')
 })
 
 test('shouldPruneHealth: live rows never pruned, dead rows only past retention', () => {

@@ -4,6 +4,8 @@
  * @module @local/dsh-butler/logic
  */
 
+import { zstdDecompressSync } from 'node:zlib'
+
 /**
  * Deployment-global tool-use convention injected into every agent's system
  * prompt by the Host plugin (unscoped registration). Keep this text short: it
@@ -801,6 +803,169 @@ export function stallDue(entry, now, stallMinutes) {
   if (running === undefined || entry.stallAlerted) return false
   return running > stallMinutes * 60000
 }
+
+/**
+ * Detect a system-wide memory emergency that can kill the DSH renderer.
+ *
+ * The 2026-12-18 renderer OOM was not DSH's own heap: an external process held
+ * 28.2 GB of commit and Windows killed the renderer (and dwm) for lack of
+ * resources. Free physical memory near zero is the cheapest host-side proxy for
+ * that condition (the host plugin cannot read the renderer's heap or the commit
+ * charge), so the sentinel watches `os.freemem()` and warns the butler before
+ * the next renderer crash.
+ * @param options - freePhysicalBytes, thresholdMb, and totalBytes (all optional).
+ * @returns undefined when memory looks healthy, else the measured shortfall.
+ */
+export function memoryPressureProblem({ freePhysicalBytes, thresholdMb = 1024, totalBytes } = {}) {
+  const free = Number(freePhysicalBytes)
+  const limit = Number(thresholdMb)
+  if (!Number.isFinite(free) || free < 0) return undefined
+  if (!Number.isFinite(limit) || limit <= 0) return undefined
+  if (free >= limit * 1024 * 1024) return undefined
+  const total = Number(totalBytes)
+  return {
+    freeMb: Math.round(free / (1024 * 1024)),
+    thresholdMb: Math.round(limit),
+    ...(Number.isFinite(total) && total > 0
+      ? { totalGb: Math.round((total / (1024 ** 3)) * 10) / 10 }
+      : {}),
+  }
+}
+
+/**
+ * Whether a memory warning may be queued again. One alert per episode with a
+ * cooldown, so a long low-memory period does not flood the butler.
+ * @param state - previous alert state `{ alerted, at }`.
+ * @param now - current timestamp.
+ * @param cooldownMs - minimum gap between two alerts.
+ */
+export function memoryAlertDue(state, now, cooldownMs = 30 * 60000) {
+  if (state === undefined || state === null || state.alerted !== true) return true
+  if (!Number.isFinite(Number(state.at))) return true
+  return now - Number(state.at) >= cooldownMs
+}
+
+/** Raw session log file name (multi-frame zstd, one JSON event per line). */
+export const SESSION_LOG_FILE = 'session.v4.jsonl.zstd'
+
+/** zstd frame magic used by the session log writer. */
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * Decode a multi-frame zstd session log into parsed events.
+ *
+ * The log is a concatenation of independently compressed frames (the writer
+ * seals a frame per batch), so splitting on the frame magic and decompressing
+ * each slice is the only reliable read. Corrupt frames and torn lines are
+ * skipped rather than failing the whole read: a reply is still worth returning
+ * when the tail frame is damaged.
+ * @param buffer - raw file contents.
+ * @returns parsed event objects in file order.
+ */
+export function decodeSessionLogFrames(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return []
+  const starts = []
+  for (let index = buffer.indexOf(ZSTD_MAGIC, 0); index !== -1; index = buffer.indexOf(ZSTD_MAGIC, index + 4)) {
+    starts.push(index)
+  }
+  const chunks = []
+  for (let index = 0; index < starts.length; index += 1) {
+    const from = starts[index]
+    const to = index + 1 < starts.length ? starts[index + 1] : buffer.length
+    try {
+      chunks.push(zstdDecompressSync(buffer.subarray(from, to)).toString('utf8'))
+    } catch {
+      // A truncated final frame is expected after a crash; keep earlier frames.
+    }
+  }
+  const text = chunks.join('')
+  const events = []
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue
+    try { events.push(JSON.parse(line)) } catch { /* torn line at a frame boundary */ }
+  }
+  return events
+}
+
+/**
+ * Join the text parts of one `assistant/message` event.
+ *
+ * Assistant messages carry an array of content parts; a step that only calls
+ * tools has tool-call parts and NO text, which is exactly the case the reply
+ * reader must skip instead of reporting an empty answer.
+ * @param event - a parsed session event.
+ * @returns the joined text, or '' when the message has no text part.
+ */
+export function assistantMessageText(event) {
+  if (event?.type !== 'assistant/message') return ''
+  const content = event.data?.message?.content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const part of content) {
+    if (part?.type === 'text' && typeof part.text === 'string') parts.push(part.text)
+  }
+  return parts.join('\n')
+}
+
+/**
+ * Collect the newest assistant replies that actually contain text.
+ *
+ * Walks the events backwards so a long log does not need to be scanned from
+ * the start, skips tool-only assistant messages (counting them), and returns
+ * the requested number of replies in chronological order.
+ * @param events - decoded session events.
+ * @param options - `lastN` (default 1) and `turn` filter (optional).
+ * @returns `{ replies, skippedNoText }`; a skipped count refers to the scan
+ *   window between the newest reply and the oldest one returned.
+ */
+export function selectAssistantReplies(events, { lastN = 1 } = {}) {
+  const wanted = Number.isInteger(lastN) && lastN > 0 ? lastN : 1
+  const replies = []
+  let skippedNoText = 0
+  for (let index = (Array.isArray(events) ? events.length : 0) - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'assistant/message') continue
+    const text = assistantMessageText(event)
+    if (text.trim().length === 0) {
+      skippedNoText += 1
+      continue
+    }
+    replies.push({
+      turn: typeof event.data?.turn === 'number' ? event.data.turn : undefined,
+      time: typeof event.time === 'number' ? event.time : undefined,
+      text,
+    })
+    if (replies.length >= wanted) break
+  }
+  replies.reverse()
+  return { replies, skippedNoText }
+}
+
+/**
+ * Apply the caller's character budget to one reply.
+ *
+ * `maxChars <= 0` (the default) NEVER truncates: the whole point of this tool
+ * is to show the complete final answer. An explicit positive budget truncates
+ * with a marker naming the original length, so a cut is never silent.
+ * @param text - full reply text.
+ * @param maxChars - 0/undefined means unlimited.
+ */
+export function clipReplyText(text, maxChars = 0) {
+  const value = String(text ?? '')
+  const limit = Number(maxChars)
+  if (!Number.isFinite(limit) || limit <= 0 || value.length <= limit) {
+    return { text: value, chars: value.length, truncated: false }
+  }
+  const original = value.length
+  return {
+    text: `${value.slice(0, Math.trunc(limit))}\n…[已截断：原文 ${original} 字符，仅显示前 ${Math.trunc(limit)} 字符]`,
+    chars: original,
+    truncated: true,
+  }
+}
+
+/** Replies above this size are returned but flagged, never silently cut. */
+export const LARGE_REPLY_CHARS = 200_000
 
 /** Whether a delivered outbox record passed the retention window. */
 export function shouldPruneDelivered(message, now, retentionMs) {
