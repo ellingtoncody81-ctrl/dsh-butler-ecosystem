@@ -11,13 +11,13 @@ import { zstdCompressSync } from 'node:zlib'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer, credentialState,
-  formatInterruptedTurnAlert, modelErrorFromEvent, SESSION_FILES, sessionShortId,
-  sessionFileSkeleton, refreshSessionFileMeta, handoverStatusSummary,
+  formatInterruptedTurnAlert, modelErrorFromEvent, sessionShortId,
   resolveSessionReference, formatSessionReferenceError,
-  buildColdSessionRows, sessionTitleFromSummary, sessionTitleText, retiredPlanFileMessage,
+  buildColdSessionRows, sessionTitleFromSummary, sessionTitleText,
   subagentModelSwitchProblem, butlerIdentityDecision, isVerifiedForkOf,
   decodeSessionLogFrames, selectAssistantReplies, clipReplyText, LARGE_REPLY_CHARS,
-  SESSION_LOG_FILE } from './logic.js'
+  SESSION_LOG_FILE, isSubagentSessionHeader, rootSessionIdOf, subagentColdWakeRefusal, goalResumeHint,
+  parseCrashReport, formatCrashReportNotice } from './logic.js'
 
 const root = path.dirname(fileURLToPath(import.meta.url))
 const read = rel => readFileSync(path.join(root, rel), 'utf8')
@@ -89,6 +89,11 @@ test('non-butler agents get butler tools hidden with agent-scoped tools.restrict
   const visibilityBlock = index.slice(visibilityStart, guardStart)
   assert.match(visibilityBlock, /agent\.ctx\.effect\(\(\) => agent\.ctx\.tools\.restrict\(\{ deny \}\)\)/)
   assert.match(visibilityBlock, /ctx\.tools\.definitions\(agent\)/, 'intersects with registered names')
+  assert.match(visibilityBlock, /showButlerTools\(agent\)\s*\r?\n\s*registerRole\(agent\)/,
+    'a butler also gets the role prompt')
+  assert.match(visibilityBlock, /hideButlerTools\(agent\)\s*\r?\n\s*unregisterRole\(agent\)/,
+    'a displaced butler loses the role prompt, not only the tools')
+  assert.match(index, /const unregisterRole = \(agent\) => \{/, 'role removal helper exists')
   assert.match(index, /const BUTLER_TOOL_NAMES = Object\.freeze\(\[[\s\S]*?\]\)/)
   const roleStart = index.indexOf('// Butler role section lifecycle + tool-visibility sync.')
   const roleEnd = index.indexOf('// Human-facing /butler command.', roleStart)
@@ -153,9 +158,16 @@ test('non-butler agents get butler tools hidden with agent-scoped tools.restrict
   }
   const domain = { global: { get: () => registry } }
   const cwdOf = session => ctx.workingDirectory.get(session)
+  const roleCalls = []
   const { syncButlerToolVisibility } = runInNewContext(
     `${namesBlock}\n${visibilityBlock}\n;({ syncButlerToolVisibility })`,
-    { ctx, domain, cwdOf, butlerIdentityDecision, isVerifiedForkOf },
+    {
+      ctx, domain, cwdOf, butlerIdentityDecision, isVerifiedForkOf,
+      // The role section itself is registered through the real lifecycle block;
+      // here we record which agents the sync asks to give/remove it to.
+      registerRole: agent => roleCalls.push(`add:${agent.session.id}`),
+      unregisterRole: agent => roleCalls.push(`drop:${agent.session.id}`),
+    },
   )
 
   syncButlerToolVisibility()
@@ -169,16 +181,26 @@ test('non-butler agents get butler tools hidden with agent-scoped tools.restrict
   assert.equal(partialAgent.restrictCalls[0].length, 14)
   assert.doesNotMatch(partialAgent.restrictCalls[0].join(','), /butler_goal/)
   assert.equal(warns.length, 0, 'no unknown-name failures')
+  // The role prompt follows the same allow-list as the tools.
+  assert.ok(roleCalls.includes('add:session-butler'), 'the registered butler gets the role prompt')
+  assert.ok(roleCalls.includes('add:session-fork'), 'a verified fork may still claim the role')
+  assert.ok(roleCalls.includes('drop:session-other'), 'a non-butler must NOT keep the butler role prompt')
+  assert.ok(roleCalls.includes('drop:session-partial'), 'a partial non-butler also loses the role prompt')
 
   syncButlerToolVisibility()
   assert.equal(otherAgent.restrictCalls.length, 1, 're-sync does not stack duplicate restrictions')
 
-  // /butler registration moves: the new butler is revealed, the old one hidden.
+  // /butler registration moves: the new butler is revealed, the old one hidden —
+  // and the old butler's role prompt is removed in the same pass.
+  roleCalls.length = 0
   registry.butlerSessionId = 'session-other'
   syncButlerToolVisibility()
   assert.equal(otherAgent.lifted, 1, 'restriction lifted for the newly registered session')
   assert.equal(butlerAgent.restrictCalls.length, 1, 'the displaced session is restricted')
   assert.equal(forkAgent.restrictCalls.length, 1, 'a fork of another session no longer qualifies')
+  assert.ok(roleCalls.includes('add:session-other'), 'the new butler gets the role prompt')
+  assert.ok(roleCalls.includes('drop:session-butler'), 'the displaced butler loses the role prompt')
+  assert.ok(roleCalls.includes('drop:session-fork'), 'a fork of the displaced butler loses it too')
   assert.equal(warns.length, 0)
 })
 
@@ -210,6 +232,107 @@ test('memory sentinel watches free physical memory and warns the butler once per
   assert.match(block, /mem-watch\.ps1/, 'the alert points at the diagnostic script')
   assert.match(block, /先不要重启 DSH/)
   assert.match(block, /python\.exe/)
+})
+
+// 2026-12-25 renderer crash: DSH Desktop writes crash-<time>-<source>.log, but
+// the plugin can only read it after the next start. Surface each new report to
+// the butler once, with host memory and the largest session logs.
+test('desktop crash reports are surfaced to the butler once with host context', async () => {
+  const index = read('index.js')
+  assert.match(index, /crashWatch: z\.boolean\(\)\.default\(true\)/)
+  assert.match(index, /crashWatchIntervalMs: z\.number\(\)\.min\(5000\)\.default\(60000\)/)
+  assert.match(index, /crashWatchLookbackMs: z\.number\(\)\.min\(1000\)\.default\(600000\)/)
+  assert.match(index, /parseCrashReport, formatCrashReportNotice \} from '\.\/logic\.js'/)
+  const start = index.indexOf('  const desktopCrashLogDir = () => {')
+  const end = index.indexOf('  if (config.crashWatch) {', start)
+  assert.ok(start > 0 && end > start, 'crash watcher helper block present')
+  const block = index.slice(start, end)
+  const wiring = index.slice(end, index.indexOf('// Warmed-session lifecycle', end))
+  assert.match(wiring, /ctx\.timer\.interval\(/, 'crash scan timer wired')
+  assert.match(wiring, /config\.crashWatchIntervalMs/)
+  assert.match(wiring, /void scanDesktopCrashReports\(\)/, 'a startup scan reports the crash that preceded this start')
+
+  const appData = 'C:/appdata'
+  const logsDir = path.join(appData, '@deepseek-ai', 'dsh-desktop', 'logs')
+  const dshHome = 'C:/dsh'
+  const now = Date.now()
+  const files = new Map()
+  const crashReport = [
+    'time: 2026-12-24T20:10:21.031Z',
+    'source: renderer',
+    'phase: running',
+    'app: @deepseek-ai/dsh-desktop 0.2.2-rc.5',
+    'electron: 44.7.0',
+    'node: 24.21.0',
+    'shell pid: 20412',
+    '',
+    '--- error ---',
+    'Error: Desktop renderer exited: crashed',
+    '',
+    '--- renderer console (error level, oldest first) ---',
+    '(no error-level renderer console output was captured)',
+  ].join('\n')
+  files.set(path.join(logsDir, 'crash-2026-12-24T20-10-21-031Z-renderer.log'), { content: crashReport, mtimeMs: now - 60_000 })
+  // Outside the lookback window: never reported on this start.
+  files.set(path.join(logsDir, 'crash-2026-12-18T05-56-39-549Z-renderer.log'), { content: crashReport, mtimeMs: now - 2 * 60 * 60 * 1000 })
+  files.set(path.join(logsDir, 'notes.txt'), { content: 'not a report', mtimeMs: now })
+  files.set(path.join(logsDir, 'crash-2026-12-25T00-00-00-000Z-renderer.log'), { content: 'garbage without a header', mtimeMs: now - 1000 })
+  files.set(path.join(dshHome, 'sessions', 'ws1', 'session-aaa', SESSION_LOG_FILE), { content: '', mtimeMs: now, size: 11 * 1024 * 1024 })
+  files.set(path.join(dshHome, 'sessions', 'ws1', 'session-bbb', SESSION_LOG_FILE), { content: '', mtimeMs: now, size: 2 * 1024 * 1024 })
+  const dirs = new Map([
+    [logsDir, [...files.keys()].filter(p => path.dirname(p) === logsDir).map(p => path.basename(p))],
+    [path.join(dshHome, 'sessions'), ['ws1']],
+    [path.join(dshHome, 'sessions', 'ws1'), ['session-aaa', 'session-bbb']],
+    // Session log directories exist but are never listed (only stat'ed).
+    [path.join(dshHome, 'sessions', 'ws1', 'session-aaa'), []],
+    [path.join(dshHome, 'sessions', 'ws1', 'session-bbb'), []],
+  ])
+  const existsDir = target => dirs.has(target)
+  const missing = () => { const error = new Error('ENOENT'); error.code = 'ENOENT'; return error }
+  const queued = []
+  const { scanDesktopCrashReports } = runInNewContext(`${block}\n;({ scanDesktopCrashReports })`, {
+    process: { platform: 'win32', env: { APPDATA: appData, DSH_HOME: dshHome } },
+    path,
+    homedir: () => 'C:/home',
+    readdir: async (target, options) => {
+      const value = dirs.get(target)
+      if (value === undefined) throw missing()
+      // fs.readdir returns names by default, Dirents with { withFileTypes: true }.
+      return options?.withFileTypes === true
+        ? value.map(name => ({ name, isDirectory: () => existsDir(path.join(target, name)) }))
+        : value
+    },
+    stat: async target => {
+      const entry = files.get(target)
+      if (entry === undefined) throw missing()
+      return { isFile: () => true, isDirectory: () => false, size: entry.size ?? Buffer.byteLength(entry.content), mtimeMs: entry.mtimeMs ?? now }
+    },
+    readFile: async target => {
+      const entry = files.get(target)
+      if (entry === undefined) throw missing()
+      return entry.content
+    },
+    config: { crashWatchLookbackMs: 600000 },
+    ctx: { logger: { warn() {} } },
+    queueToButler: async (source, text) => { queued.push({ source, text }) },
+    freemem: () => 4600 * 1024 * 1024,
+    totalmem: () => 16 * 1024 * 1024 * 1024,
+    parseCrashReport, formatCrashReportNotice, SESSION_LOG_FILE,
+  })
+
+  await scanDesktopCrashReports()
+  assert.equal(queued.length, 1, 'only the fresh, valid report is queued')
+  assert.equal(queued[0].source, 'butler:crash-watch')
+  assert.match(queued[0].text, /Desktop renderer exited: crashed/)
+  assert.match(queued[0].text, /未捕获到 error 级输出/)
+  assert.match(queued[0].text, /exitCode/, 'the diagnostic gap is stated to the butler')
+  assert.match(queued[0].text, /session-aaa 11 MB/, 'largest session log listed')
+  assert.match(queued[0].text, /session-bbb 2 MB/)
+  assert.match(queued[0].text, /可用 4600 MB \/ 共 16 GB/)
+  assert.doesNotMatch(queued[0].text, /05-56-39/, 'old crashes are not re-reported')
+
+  await scanDesktopCrashReports()
+  assert.equal(queued.length, 1, 'one alert per crash file, never repeated on each scan')
 })
 
 // Exercise the REAL butler_read_reply tool block against an in-memory session
@@ -391,7 +514,7 @@ test('the completion watch is armed before steer, not after', () => {
   const index = read('index.js')
   const passStart = index.indexOf('const deliverPassOnce')
   assert.ok(passStart > 0, 'delivery pass present')
-  const pass = index.slice(passStart, passStart + 8000)
+  const pass = index.slice(passStart, passStart + 16000)
   const watchIdx = pass.indexOf('await armWatch(message)')
   const steerIdx = pass.indexOf('target.steer(')
   assert.ok(watchIdx > 0, 'watch is armed in the pass')
@@ -486,12 +609,212 @@ test('a cold target is resumed so a brief can be delivered without manual openin
     'the retained handles are still released when the plugin unloads')
 })
 
+// Regression (2026-12-22): a cold SUBAGENT woken as an independent session
+// (ctx.agents.resume) gets no resident activation, so team tools fail with
+// "agent has no active runtime owner" and the lead sees "subagent ... is
+// unavailable". Cold subagent briefs must go through the root's subagent tree
+// (ctx.subagents.prompt), and every other cold-wake entry point must refuse.
+function subagentDeliveryHarness({ headers, liveRoot = true, promptApi = true, goals = undefined }) {
+  const index = read('index.js')
+  const start = index.indexOf('  const sessionHeaderMap = async (signal) => {')
+  const end = index.indexOf('  // Official read-only cold-session data for butler_report.')
+  assert.ok(start > 0 && end > start, 'subagent delivery helper block present')
+  const block = index.slice(start, end)
+  const warmed = new Map()
+  const resumeCalls = []
+  const promptCalls = []
+  const agents = new Map()
+  const rootId = headers.find(header => header.id === 'session-root')?.id
+  if (liveRoot && rootId !== undefined) agents.set(rootId, { id: rootId, session: { id: rootId } })
+  const ctx = {
+    get: service => {
+      if (service === 'sessionQuery') return { listSessions: async () => headers.map(header => ({ header })) }
+      if (service === 'goals') return goals
+      return undefined
+    },
+    agents: {
+      get: id => agents.get(id),
+      resume: async ({ resumeSessionId }) => {
+        resumeCalls.push(resumeSessionId)
+        const agent = { id: resumeSessionId, session: { id: resumeSessionId } }
+        agents.set(resumeSessionId, agent)
+        return { agent, dispose: async () => {} }
+      },
+    },
+    subagents: promptApi
+      ? { prompt: async request => { promptCalls.push(request); return { messageId: 'sub-msg-1' } } }
+      : undefined,
+    logger: { warn() {} },
+  }
+  const { deliverColdSubagentBrief } = runInNewContext(`${block}\n;({ deliverColdSubagentBrief })`, {
+    ctx, warmed, randomUUID: () => 'req-1',
+    isSubagentSessionHeader, rootSessionIdOf, subagentColdWakeRefusal, goalResumeHint,
+  })
+  return { deliverColdSubagentBrief, warmed, resumeCalls, promptCalls, agents }
+}
+
+test('a cold subagent brief is routed through its root, never resumed on its own', async () => {
+  const headers = [
+    { id: 'session-root', cwd: 'D:/xashcs2' },
+    { id: 'session-child', cwd: 'D:/xashcs2', origin: 'subagent', parentSession: 'session-root' },
+  ]
+  const h = subagentDeliveryHarness({ headers })
+  const message = { id: 'message-1', targetSessionId: 'session-child', kind: 'brief', text: '继续' }
+  const result = await h.deliverColdSubagentBrief(message, { prefix: '[Butler brief #message] ', signal: new AbortController().signal })
+  assert.equal(result.rootSessionId, 'session-root')
+  assert.equal(result.rootWasCold, false)
+  assert.equal(result.messageId, 'sub-msg-1')
+  assert.equal(h.promptCalls.length, 1, 'delivered through the subagent tree prompt path')
+  assert.equal(h.promptCalls[0].childSessionId, 'session-child')
+  assert.equal(h.promptCalls[0].delivery, 'queue')
+  assert.match(h.promptCalls[0].content[0].text, /^\[Butler brief #message\] 继续$/)
+  assert.deepEqual(h.resumeCalls, [], 'neither the child nor a live root was resumed')
+  assert.equal(h.warmed.has('session-child'), false, 'the child is owned by the subagent runtime, not warmed')
+})
+
+test('a cold subagent whose root is also cold wakes the root, then routes through it', async () => {
+  const headers = [
+    { id: 'session-root', cwd: 'D:/xashcs2' },
+    { id: 'session-mid', cwd: 'D:/xashcs2', origin: 'subagent', parentSession: 'session-root' },
+    { id: 'session-child', cwd: 'D:/xashcs2', origin: 'subagent', parentSession: 'session-mid' },
+  ]
+  const h = subagentDeliveryHarness({ headers, liveRoot: false })
+  const result = await h.deliverColdSubagentBrief(
+    { id: 'message-2', targetSessionId: 'session-child', kind: 'brief', text: '继续' },
+    { prefix: '[Butler brief #m2] ', signal: new AbortController().signal },
+  )
+  assert.equal(result.rootSessionId, 'session-root')
+  assert.equal(result.rootWasCold, true)
+  assert.deepEqual(h.resumeCalls, ['session-root'], 'only the ROOT is resumed; the child is never resumed independently')
+  assert.equal(h.warmed.has('session-root'), true, 'the woken root stays live')
+  assert.equal(h.warmed.has('session-child'), false)
+  assert.equal(h.promptCalls.length, 1)
+})
+
+test('a cold subagent is refused with an actionable hint when the team route is unavailable', async () => {
+  const headers = [
+    { id: 'session-root', cwd: 'D:/xashcs2' },
+    { id: 'session-child', cwd: 'D:/xashcs2', origin: 'subagent', parentSession: 'session-root' },
+  ]
+  const h = subagentDeliveryHarness({ headers, promptApi: false, liveRoot: false })
+  await assert.rejects(
+    () => h.deliverColdSubagentBrief(
+      { id: 'message-3', targetSessionId: 'session-child', kind: 'brief', text: '继续' },
+      { prefix: '[Butler brief #m3] ', signal: new AbortController().signal },
+    ),
+    error => error.code === 'SUBAGENT_COLD_WAKE_REFUSED'
+      && /no active runtime owner/.test(error.message)
+      && /session-root/.test(error.message)
+      && /butler_send/.test(error.message),
+  )
+  assert.deepEqual(h.resumeCalls, [], 'nothing is woken when the team route is unavailable')
+})
+
+test('a cold subagent brief reports a paused root goal as a resume hint, and the delivery pass routes before any resume', async () => {
+  const headers = [
+    { id: 'session-root', cwd: 'D:/xashcs2' },
+    { id: 'session-child', cwd: 'D:/xashcs2', origin: 'subagent', parentSession: 'session-root' },
+  ]
+  const goals = { get: () => ({ phase: 'paused', activation: 'disarmed' }) }
+  const h = subagentDeliveryHarness({ headers, goals })
+  const result = await h.deliverColdSubagentBrief(
+    { id: 'message-4', targetSessionId: 'session-child', kind: 'brief', text: '继续' },
+    { prefix: '[Butler brief #m4] ', signal: new AbortController().signal },
+  )
+  assert.match(result.goalHint, /butler_goal \{ action: "resume" \}/)
+
+  const index = read('index.js')
+  const passStart = index.indexOf('const deliverPassOnce')
+  const pass = index.slice(passStart, index.indexOf('const label = message.kind', passStart))
+  const routeIdx = pass.indexOf('deliverColdSubagentBrief(message,')
+  const childResumeIdx = pass.indexOf('resumeSessionId: message.targetSessionId')
+  assert.ok(routeIdx > 0, 'the pass routes subagent briefs')
+  assert.ok(childResumeIdx > 0, 'ordinary cold targets still resume in place')
+  assert.ok(routeIdx < childResumeIdx, 'the subagent branch must run BEFORE the independent resume')
+  assert.match(pass.slice(routeIdx - 400, routeIdx), /if \(picture\.isSubagent\) \{/, 'routing is gated on the subagent check')
+  assert.match(pass, /ctx\.subagents\.prompt|deliverColdSubagentBrief/) // uses the team channel, not an independent wake
+  // Every other cold-wake entry point refuses subagents instead of resuming them.
+  const guards = [...index.matchAll(/refuseIndependentSubagentWake\(\{/g)].length
+  assert.ok(guards >= 3, `compact/set_team/repair guards present (found ${guards})`)
+  assert.match(index, /operation: 'compact'/)
+  assert.match(index, /operation: 'switch team mode for'/)
+  assert.match(index, /operation: 'repair'/)
+  assert.match(index, /operation: 'deliver to'/)
+})
+
 test('the role forbids verifying results through the turn outline preview', () => {
   const index = read('index.js')
   assert.match(index, /never treat a turn outline \/ response preview as a complete answer/,
     'role text must warn against turnOutline verification')
-  assert.match(index, /\.butler\/sessions\/<session-id first 8>\/handover\.md/,
-    'role text points at the per-session handover file')
+  assert.match(index, /butler_read_reply/, 'role text points at the full-reply tool')
+  assert.doesNotMatch(index, /handover/i, 'role text no longer mentions handover')
+})
+
+// Prompt-text audit (2026-12-25): the role, tool descriptions and locales must
+// describe v0.4 current behaviour, not the removed plan/handover world or the
+// old "just send 继续" reflex.
+test('the injected role text matches current behaviour (no stale plan/continue/team wording)', () => {
+  const index = read('index.js')
+  const rawRole = index.slice(index.indexOf('const BUTLER_ROLE_TEXT'), index.indexOf('export async function apply'))
+  assert.ok(rawRole.length > 1000, 'role text block found')
+  // Join the JS string-array literal into the text the model actually receives.
+  const role = rawRole.replace(/'\s*,\s*\r?\n\s*'/g, ' ').replace(/\\'/g, "'")
+  // Compactness budget (2026-12-25): the role prompt was trimmed from ~5.8k to
+  // under 3.5k chars; keep it from silently growing back.
+  const roleItems = [...rawRole.matchAll(/^\s*'((?:[^'\\]|\\.)*)',?\s*$/gm)].map(match => match[1].replace(/\\'/g, "'"))
+  const roleText = roleItems.join('\n')
+  assert.ok(roleText.length >= 2500, 'role text was not gutted')
+  assert.ok(roleText.length <= 3500, `role text stays compact (${roleText.length} chars)`)
+  assert.deepEqual(roleItems, [...new Set(roleItems)], 'role text has no duplicated lines')
+  assert.doesNotMatch(role, /stuck project/i, 'no "stuck projects" (sessions/turns now)')
+  assert.match(role, /stuck sessions/, 'alerts are described as session-level')
+  assert.doesNotMatch(role, /project_plan|handover|plan-keeper/i, 'removed features are absent')
+  assert.match(role, /cold SUBAGENT is refused/, 'role: a cold subagent is not independently woken')
+  assert.match(role, /cold ROOT session is resumed and released/, 'role: only a cold root is resumed by set_team')
+  assert.match(role, /butler_answer_question/, 'role names the question tool')
+  assert.match(role, /Approval and plan-review intents/, 'role: approval/plan-review intents are never answered')
+  assert.match(role, /butler_goal \{ action: "resume" \}/, 'role: goal recovery uses resume')
+  assert.match(role, /instead\s+of sending\s+another "继续"/, 'role: no send-continue reflex in goal mode')
+  assert.match(role, /NEVER resume a subagent as an independent/, 'role: subagent cold-wake rule present')
+})
+
+test('tool descriptions describe the current cold-subagent, goal and question rules', () => {
+  const index = read('index.js')
+  const block = (name) => {
+    const start = index.indexOf(`name: '${name}'`)
+    const next = index.indexOf("name: 'butler_", start + 10)
+    // Join the JS string-concatenation source into the description text.
+    return index.slice(start, next > start ? next : start + 4000).replace(/'\s*\+\s*'/g, '').replace(/\\'/g, "'")
+  }
+  assert.match(block('butler_send'), /including subagents/, 'send covers subagents explicitly')
+  assert.match(block('butler_send'), /cold ROOT or ordinary target/, 'send qualifies which cold targets are resumed')
+  assert.match(block('butler_set_team'), /cold SUBAGENT session is REFUSED/, 'set_team refuses cold subagents')
+  assert.match(block('butler_compact'), /cold SUBAGENT is REFUSED/, 'compact refuses cold subagents')
+  assert.match(block('butler_repair_tools'), /cold SUBAGENT is REFUSED/, 'repair refuses cold subagents')
+  assert.match(block('butler_answer_question'), /Only ORDINARY questions/, 'answer tool limits scope')
+  assert.match(block('butler_answer_question'), /approval and plan-review intents/, 'answer tool names the excluded intents')
+  assert.match(block('butler_goal'), /automatic failure stop is recovered by action "resume"/, 'goal tool states the recovery path')
+  assert.match(block('butler_goal'), /do not send another "继续"/, 'goal tool rejects the send-continue reflex')
+  assert.match(block('butler_goal'), /control its ROOT's goal/, 'goal tool redirects subagent targets to the root')
+})
+
+test('README, locales and package metadata are in sync with the audited prompts', () => {
+  const readme = read('README.md')
+  assert.match(readme, /\| `firstTokenTimeoutMs` \| `300000` \|/, 'README documents the 5-minute default')
+  assert.match(readme, /冷\*\*根\*\*会话 resume→切换→\*\*立即释放\*\*/, 'README set_team: only cold roots are resumed')
+  assert.match(readme, /冷\*\*子代理\*\*会被拒绝并提示/, 'README set_team: cold subagents are refused')
+  assert.match(readme, /冷子代理不走这条路/, 'README cold delivery points at the subagent route')
+  const zh = JSON.parse(read('locale/zh.json')).meta.description
+  const en = JSON.parse(read('locale/en.json')).meta.description
+  assert.match(zh, /冷根会话自动 resume 后立即释放；冷子代理会被拒绝/, 'zh locale set_team wording')
+  assert.match(zh, /butler_answer_question 只代答被委派的普通提问/, 'zh locale answer scope')
+  assert.match(en, /a cold ROOT session is resumed then released immediately; a cold SUBAGENT is refused/, 'en locale set_team wording')
+  assert.match(en, /butler_answer_question answers only ordinary questions/, 'en locale answer scope')
+  assert.match(readme, /\| `crashWatch` \| `true` \|/, 'README documents crashWatch')
+  assert.match(readme, /\| `crashWatchLookbackMs` \| `600000` \|/, 'README documents the lookback')
+  assert.match(zh, /崩溃日志（crash-\*\.log）/, 'zh locale mentions crash watcher')
+  assert.match(en, /watches the DSH Desktop crash logs/, 'en locale mentions crash watcher')
+  assert.equal(JSON.parse(read('package.json')).version, '0.4.4')
 })
 
 // Reported defect: a created session that is never attached to a workspace is
@@ -928,7 +1251,7 @@ function setModelHarness() {
   }
   const { tool } = runInNewContext(`${helperBlock}\n${setBlock}\n;({ tool: offSetModel })`, {
     ctx, defineTool: candidate => candidate, path, readFile: async () => '', writeFile: async () => {}, mkdir: async () => {},
-    SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
+    sessionShortId,
     resolveSessionReference, formatSessionReferenceError,
     providerCredentialStatus: async () => ({ status: 'ok', refs: [], oauth: false }),
     subagentModelSwitchProblem,
@@ -1184,12 +1507,8 @@ test('butler registers butler:conventions on the global prompt layer for every a
   const en = JSON.parse(read('locale/en.json')).meta.description
   assert.match(zh, /全局工具使用约定/)
   assert.match(en, /global tool-use convention/i)
-  assert.match(zh, /project_plan_\*/)
-  assert.match(zh, /handover\.md/)
-  assert.doesNotMatch(zh, /plan_write/)
-  assert.match(en, /project_plan_\*/)
-  assert.match(en, /handover\.md/)
-  assert.doesNotMatch(en, /plan_write/)
+  assert.doesNotMatch(zh, /handover|project_plan|plan_write/, 'locale no longer advertises removed features')
+  assert.doesNotMatch(en, /handover|project_plan|plan_write/, 'locale no longer advertises removed features')
   assert.match(read('README.md'), /## 全局工具使用约定/)
 })
 
@@ -1291,6 +1610,7 @@ function goalHarness() {
   const goalAudit = { put: async (id, row) => { audits.push(row) } }
   const { tool } = runInNewContext(`${block}\n;({ tool: offGoal })`, {
     ctx, goalAudit, defineTool: tool => tool, randomUUID: () => `audit-${audits.length}`,
+    isSubagentSessionHeader,
     resolveTargetSession: async input => {
       const id = String(input)
       const known = agents.get(id) ?? (id === 'session-cold' ? { session: { id } } : undefined)
@@ -1420,84 +1740,6 @@ test('butler_goal is guard restricted to the registered butler and refuses missi
   assert.match(index, /offGoal\(\)/)
 })
 
-// Exercise the real session-file helpers with an in-memory fs (the tests
-// never touch the workspace filesystem). butler_session_files was removed;
-// handover.md is maintained with the ordinary read/write/edit tools, and this
-// plugin only auto-provisions the skeleton and reads the status summary.
-function sessionFileHarness() {
-  const index = read('index.js')
-  const helperStart = index.indexOf('  const cwdOf = (session) => {')
-  const helperEnd = index.indexOf('  const providerCredentialStatus = async (provider) => {')
-  const helperBlock = index.slice(helperStart, helperEnd)
-  const files = new Map()
-  const dirs = new Set()
-  const makeError = (code, message) => { const error = new Error(message); error.code = code; return error }
-  const readFile = async target => {
-    if (!files.has(target)) throw makeError('ENOENT', 'not found')
-    return files.get(target)
-  }
-  const writeFile = async (target, content, options) => {
-    const flag = typeof options === 'object' && options !== null ? options.flag : undefined
-    if (flag === 'wx' && files.has(target)) throw makeError('EEXIST', 'exists')
-    files.set(target, String(content))
-  }
-  const mkdir = async dir => { dirs.add(dir) }
-  const agent = { session: { id: 'session-abcdef12-1111-2222-3333-444455556666' } }
-  const agents = new Map([[agent.session.id, agent]])
-  const registry = {
-    list: () => [{
-      path: 'C:/fake-ws',
-      sessionIds: [agent.session.id, 'session-12345678-dead'],
-    }],
-    archivedSessionIds: [],
-  }
-  const ctx = {
-    get: service => service === 'sessionTitle'
-      ? { get: () => ({ title: '测试会话' }) }
-      : service === 'workspaceRegistry' ? registry : undefined,
-    workingDirectory: { get: () => 'C:/fake-ws' },
-    agents: { get: id => agents.get(id), list: () => [...agents.values()] },
-    subagents: { rootOf: candidate => candidate },
-    tools: { register: candidate => candidate },
-    logger: { warn() {} },
-  }
-  const { provisionSessionFiles, readSessionMarkdown, sessionFileLocation } = runInNewContext(
-    `${helperBlock}\n;({ provisionSessionFiles, readSessionMarkdown, sessionFileLocation })`,
-    {
-      ctx, path, readFile, writeFile, mkdir,
-      SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
-      resolveSessionReference, formatSessionReferenceError, retiredPlanFileMessage,
-    })
-  return { provisionSessionFiles, readSessionMarkdown, sessionFileLocation, files, dirs, agent }
-}
-
-test('session-file helpers: only handover, path-safe, skeleton created without overwriting', async () => {
-  const h = sessionFileHarness()
-  const id = h.agent.session.id
-  const location = h.sessionFileLocation('C:/fake-ws', id, 'handover')
-  assert.equal(location.relative, '.butler/sessions/abcdef12/handover.md')
-  assert.throws(() => h.sessionFileLocation('C:/fake-ws', '../../etc/passwd', 'handover'), /invalid targetSessionId/)
-  assert.throws(() => h.sessionFileLocation('C:/fake-ws', 'session-../../etc/passwd', 'handover'), /invalid targetSessionId/)
-  assert.throws(() => h.sessionFileLocation('C:/fake-ws', id, 'plan'), /plan\.md is retired/)
-  assert.throws(() => h.sessionFileLocation('C:/fake-ws', id, '../../etc/passwd'), /`file` must be "handover"/)
-
-  await h.provisionSessionFiles(h.agent)
-  assert.equal(h.files.size, 1, 'only handover.md is provisioned')
-  assert.equal([...h.files.keys()].some(key => key.endsWith('plan.md')), false, 'no plan.md is created')
-  const handover = await h.readSessionMarkdown('C:/fake-ws', id, 'handover')
-  assert.match(handover, /^# 交接 — 测试会话/)
-  for (const heading of ['目标', '当前状态', '关键决策', '待办', '坑与失败尝试', '证据']) {
-    assert.match(handover, new RegExp(`^## ${heading}$`, 'm'), `handover heading ${heading}`)
-  }
-  const handoverPath = [...h.files.keys()].find(key => key.endsWith('handover.md'))
-  h.files.set(handoverPath, 'custom')
-  await h.provisionSessionFiles(h.agent)
-  assert.equal(await h.readSessionMarkdown('C:/fake-ws', id, 'handover'), 'custom',
-    'existing handover content is never overwritten by provisioning')
-  assert.equal(await h.readSessionMarkdown('C:/fake-ws', 'session-12345678-dead', 'handover'), undefined,
-    'reading a missing handover is reported as undefined, not an error')
-})
-
 // Exercise the real butler_send tool + real session resolver against a fake
 // session corpus and in-memory outbox (never touches the real outbox).
 function sendHarness() {
@@ -1541,7 +1783,7 @@ function sendHarness() {
     ctx, outbox, defineTool: candidate => candidate, randomUUID: () => `msg-${++nextId}`,
     MAX_BRIEF: 8000, path, readFile: async () => { throw new Error('ENOENT') },
     writeFile: async () => {}, mkdir: async () => {},
-    SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
+    sessionShortId, isSubagentSessionHeader,
     resolveSessionReference, formatSessionReferenceError,
   })
   return { tool, outboxMap, outbox, liveId }
@@ -1814,35 +2056,35 @@ test('cold-session helper is read-only, archived-excluding and truncated', () =>
   assert.match(reportBlock, /\.\.\. and \$\{cold\.omitted\} more/)
 })
 
-test('butler_report shows handover status, sessions auto-provision, and handover is plain markdown', () => {
-  const index = read('index.js')
-  assert.match(index, /handoverStatusSummary\(/)
-  assert.match(index, /readSessionMarkdown\(workspace, agent\.session\.id, 'handover'\)/)
-  assert.match(index, /lines\.push\(`  handover: \$\{handoverSummary\}`\)/)
-  assert.match(index, /handoverSummary = '—'/)
-  const sendStart = index.indexOf("name: 'butler_send'")
-  const sendBody = index.slice(sendStart, index.indexOf("name: 'butler_models'", sendStart))
-  assert.doesNotMatch(sendBody, /attachHandover|handoverAttached/, 'attachHandover was removed')
-  assert.match(index, /void provisionSessionFiles\(agent\)/)
-  assert.match(index, /const provisionSessionFiles = async \(agent\) => \{/)
-  assert.doesNotMatch(index, /name: 'butler_session_files'/)
-  assert.doesNotMatch(index, /offSessionFiles\(\)/)
-})
-
-test('plan.md is retired across the plugin: only handover is a session file', () => {
+test('butler_report and the plugin no longer carry any handover or plan-keeper surface', () => {
   const index = read('index.js')
   const logic = read('logic.js')
-  assert.match(logic, /SESSION_FILES = Object\.freeze\(\['handover'\]\)/)
-  assert.match(logic, /export function retiredPlanFileMessage\(\)/)
-  assert.match(logic, /project_plan_read\/project_plan_write\/project_plan_update/)
-  assert.match(index, /retiredPlanFileMessage\(\)/)
-  assert.match(index, /file === 'plan' \? retiredPlanFileMessage\(\)/)
-  assert.doesNotMatch(index, /TWO fixed per-session markdown files/)
-  assert.doesNotMatch(index, /`\.butler\/sessions\/<sid8>\/handover\.md` and `plan\.md`/)
+  const readme = read('README.md')
+  assert.doesNotMatch(index, /handover/i, 'no handover code or text in the entry')
+  assert.doesNotMatch(index, /project_plan|plan_keeper/i, 'no plan-keeper integration in the entry')
+  assert.doesNotMatch(logic, /handover|project_plan|plan_keeper/i, 'no handover/plan helpers in logic.js')
+  assert.doesNotMatch(readme, /handover|project_plan|plan_keeper/i, 'README no longer advertises them')
   const reportStart = index.indexOf("name: 'butler_report'")
   const reportBlock = index.slice(reportStart, index.indexOf("name: 'butler_send'", reportStart))
-  assert.doesNotMatch(reportBlock, /plan\.md/, 'butler_report does not read plan.md')
-  assert.doesNotMatch(reportBlock, /planKeeperSessions|ownPlan/, 'session plans are gone from the report')
+  assert.doesNotMatch(reportBlock, /## Projects/, 'the Projects section is gone')
+  assert.doesNotMatch(reportBlock, /handover:/, 'the per-session handover line is gone')
+  assert.match(reportBlock, /## Live sessions/)
+  assert.match(reportBlock, /## Cold sessions/)
+})
+
+test('the stuck alert is deduped per (session, turn) and defaults to five minutes', () => {
+  const index = read('index.js')
+  const logic = read('logic.js')
+  assert.match(index, /firstTokenTimeoutMs: z\.number\(\)\.min\(1000\)\.default\(300000\)/,
+    '5-minute default threshold')
+  assert.match(index, /const stuckAlertedTurns = new Map\(\)/, 'turn map lives outside the request window')
+  assert.match(index, /stuckAlertAlreadyRaised\(stuckAlertedTurns, sessionId, turn\)/)
+  // The entry is written only AFTER the alert is queued.
+  assert.match(index, /await queueToButler\(sessionId, formatStuckAlert\(\{[\s\S]{0,600}?\)\)\s*\n\s*if \(turn !== undefined\) stuckAlertedTurns\.set\(sessionId, turn\)/)
+  assert.match(index, /offs\.push\(ctx\.on\('session\/disposed', \(session\) => \{\s*\n\s*stuckAlertedTurns\.delete\(session\.id\)/)
+  assert.match(index, /thresholdMs: config\.firstTokenTimeoutMs/)
+  assert.match(logic, /export function stuckAlertAlreadyRaised\(/)
+  assert.match(logic, /同一 turn 最多提醒一次/)
 })
 
 test('toolRepairRefusal guards self-repair, running sessions and healthy targets', async () => {
@@ -1921,9 +2163,9 @@ test('the model-health monitor listens to real host events with the fields it re
     'request-error and pre-step must both delegate to next()')
 })
 
-test('first-token threshold defaults past the host retry window (~60s)', () => {
+test('first-token threshold defaults to five minutes of silence', () => {
   const src = read('index.js')
   const match = src.match(/firstTokenTimeoutMs: z\.number\(\)\.min\(\d+\)\.default\((\d+)\)/)
   assert.ok(match, 'firstTokenTimeoutMs must be configurable')
-  assert.equal(Number(match[1]), 90000, '90s exceeds the ~60s host retry window')
+  assert.equal(Number(match[1]), 300000, 'a slow relay answering in 60-90s must not alert')
 })

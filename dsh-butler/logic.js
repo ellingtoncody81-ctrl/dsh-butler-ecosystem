@@ -21,11 +21,7 @@ export const TOOL_CONVENTIONS_SECTION = Object.freeze({
     '- 看本地成果（SVG/PNG/HTML）用系统默认程序打开，不要起浏览器自动化',
     "- browser_run_code_unsafe 无 node 动态 import，import('node:fs') 必失败",
     '- 插件重载交给用户（Plugins 页面或重启），不要调 `plugin_manager`',
-    '## 会话文件约定',
-    '每个会话只维护一个文件：`.butler/sessions/<session-id前8位>/handover.md`（用 read/write/edit 维护；只写自己的，接手旧工作先读旧文件，状态写回自己）。',
-    '- `handover.md` —— 交接：目标/当前状态/决策/待办/坑与失败尝试/证据',
-    '- 计划不要写进 md：用 plan-keeper 的 `project_plan_*`（工作区级）',
-    '不要在工作区根目录或 `.butler/evidence/` 新建散装 md；证据写进 handover.md 的「证据」段。',
+    '不要在工作区根目录或 `.butler/evidence/` 新建散装 md；证据写进任务报告或会话正文。',
   ].join('\n'),
 })
 
@@ -261,9 +257,6 @@ export function subagentModelSwitchProblem({ isSubagent, policy, route, descript
   return undefined
 }
 
-/** The one fixed per-session markdown file. Plans live in plan-keeper, not md. */
-export const SESSION_FILES = Object.freeze(['handover'])
-
 /**
  * Safe directory segment for one session: 8 characters after removing the
  * optional `session-` prefix. Rejects path separators, dots, and traversal.
@@ -277,81 +270,191 @@ export function sessionShortId(sessionId) {
 }
 
 /**
- * Fixed missing-file skeleton for handover.md. Plans live in plan-keeper's
- * workspace project plan tools (`project_plan_*`), not in markdown.
- * @param file - only 'handover' is supported.
- * @param info - session id, optional title, and timestamp.
- * @returns markdown text (empty string for any other file name).
+ * Whether a persisted session header marks a subagent session.
+ *
+ * Subagents are not independent conversations: they belong to a root's resident
+ * subagent tree. `origin === 'subagent'` is the durable discriminator; a
+ * `parentSession` also means the session was created by another session.
+ * @param header - session header from sessionQuery/sessionPersistence.
+ * @returns true when the session must not be cold-resumed on its own.
  */
-export function sessionFileSkeleton(file, { sessionId, title, now = new Date() } = {}) {
-  if (file !== 'handover') return ''
-  const safeTitle = String(title ?? '').replace(/\s+/g, ' ').trim() || String(sessionId ?? '未命名会话')
-  const iso = new Date(now).toISOString()
-  return [
-    `# 交接 — ${safeTitle}`,
-    `- 会话：${sessionId}`,
-    `- 更新：${iso}`,
-    '',
-    '## 目标',
-    '',
-    '## 当前状态',
-    '- 已验证：',
-    '- 未验证：',
-    '- 阻塞：',
-    '',
-    '## 关键决策',
-    '',
-    '## 待办',
-    '- [ ] ',
-    '',
-    '## 坑与失败尝试',
-    '',
-    '## 证据',
-    '',
-  ].join('\n')
+export function isSubagentSessionHeader(header) {
+  if (!header || typeof header !== 'object') return false
+  if (header.origin === 'subagent') return true
+  return typeof header.parentSession === 'string' && header.parentSession.length > 0
 }
 
-/** Retired plan.md: explicit message pointing callers at plan-keeper. */
-export function retiredPlanFileMessage() {
-  return 'plan.md is retired: use plan-keeper\'s project_plan_read/project_plan_write/project_plan_update for the '
-    + 'workspace project plan (do not write plans into markdown). Maintain handover.md with the ordinary '
-    + 'read/write/edit tools.'
-}
-
-/** Refresh the title and `- 更新：` metadata lines when they are present. */
-export function refreshSessionFileMeta(text, file, { title, now = new Date() } = {}) {
-  const heading = '# 交接 — '
-  const safeTitle = String(title ?? '').replace(/\s+/g, ' ').trim()
-  const lines = String(text ?? '').split(/\r?\n/)
-  if (safeTitle.length > 0 && lines[0]?.startsWith(heading)) lines[0] = `${heading}${safeTitle}`
-  const iso = new Date(now).toISOString()
-  const index = lines.findIndex(line => line.startsWith('- 更新：'))
-  if (index >= 0) lines[index] = `- 更新：${iso}`
-  return lines.join('\n')
-}
-
-/** Extract one `## <heading>` section body (until the next level-2 heading). */
-export function extractMarkdownSection(text, heading) {
-  const lines = String(text ?? '').split(/\r?\n/)
-  const start = lines.findIndex(line => line.trim() === `## ${heading}`)
-  if (start < 0) return ''
-  const body = []
-  for (let index = start + 1; index < lines.length; index++) {
-    if (/^##\s/.test(lines[index].trim())) break
-    body.push(lines[index])
+/**
+ * Resolve the subagent-tree root of a session from its header chain.
+ *
+ * Walks `parentSession` links until a header without a parent is reached. The
+ * last node is the root. Returns undefined for roots, unknown sessions, and
+ * chains that cannot be resolved (cycle, missing parent, too deep).
+ * @param sessionId - the session whose root is wanted.
+ * @param headerById - Map or plain object of session id -> header.
+ * @param maxDepth - safety cap for pathological chains (default 32).
+ * @returns the root session id, or undefined when the chain is not a subagent chain.
+ */
+export function rootSessionIdOf(sessionId, headerById, maxDepth = 32) {
+  const get = (key) => {
+    if (headerById === undefined || headerById === null) return undefined
+    if (typeof headerById.get === 'function') return headerById.get(key)
+    return Object.prototype.hasOwnProperty.call(headerById, key) ? headerById[key] : undefined
   }
-  return body.join('\n').trim()
+  // Session ids appear both with and without the `session-` prefix across DSH
+  // surfaces (a bare child id's `parentSession` is often the prefixed form), so
+  // resolve a header by either spelling and return the spelling that matched.
+  const lookup = (id) => {
+    const direct = get(id)
+    if (direct !== undefined) return { key: id, header: direct }
+    const alternate = id.startsWith('session-') ? id.slice('session-'.length) : `session-${id}`
+    const other = get(alternate)
+    if (other !== undefined) return { key: alternate, header: other }
+    return undefined
+  }
+  if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+  const seen = new Set([sessionId])
+  const start = lookup(sessionId)
+  if (start === undefined) return undefined
+  let current = start.key
+  let header = start.header
+  let moved = false
+  for (let depth = 0; depth <= maxDepth; depth++) {
+    const parent = typeof header.parentSession === 'string' && header.parentSession.length > 0
+      ? header.parentSession : undefined
+    if (parent === undefined) {
+      // A root is the session with no parent; a chain that never left the
+      // start (or whose parent is gone) is not a resolvable subagent tree.
+      return moved ? current : undefined
+    }
+    if (seen.has(parent)) return undefined
+    seen.add(parent)
+    const next = lookup(parent)
+    if (next === undefined) return undefined
+    current = next.key
+    header = next.header
+    moved = true
+  }
+  return undefined
 }
 
-/** One-line handover current-status summary for butler_report. */
-export function handoverStatusSummary(text, limit = 160) {
-  const section = extractMarkdownSection(text, '当前状态')
-  if (!section) return '—'
-  const parts = section.split(/\r?\n/)
-    .map(line => line.replace(/^[-*]\s*/, '').trim())
-    .filter(line => line.length > 0 && !/^(已验证|未验证|阻塞)：$/.test(line))
-  if (parts.length === 0) return '—'
-  return truncate(parts.join('；'), limit)
+/**
+ * Refusal for waking a cold subagent as an independent session.
+ *
+ * Resuming a subagent outside its root gives it no resident activation: team
+ * tools then answer "agent has no active runtime owner" and the lead cannot
+ * address it ("subagent ... is unavailable"). Delivery must go through the
+ * root instead (the butler_send path does); other cold-wake entry points use
+ * this refusal rather than silently breaking the tree.
+ * @param info - the subagent session, its root when known, and the operation.
+ * @returns the message shown to the butler.
+ */
+export function subagentColdWakeRefusal({ sessionId, rootSessionId, operation = 'wake' } = {}) {
+  const root = typeof rootSessionId === 'string' && rootSessionId.length > 0
+    ? ` Its root is session ${rootSessionId}; deliver through that root.`
+    : ' Its root could not be resolved from the session headers; ask the lead to re-dispatch.'
+  return `refusing to ${operation} subagent session ${sessionId} as an independent cold session: `
+    + 'a subagent must be resumed under its root, otherwise it loses team membership '
+    + '(team tools fail with "agent has no active runtime owner" and the lead sees '
+    + '"subagent ... is unavailable").'
+    + root
+    + ' butler_send now routes subagent briefs through the root automatically; '
+    + 'for anything else, drive the root (or ask the lead to re-dispatch) instead of waking the child directly.'
+}
+
+/**
+ * Hint when a root has a goal that should be resumed instead of sending "继续".
+ *
+ * The user convention for goal mode: a failure stops the goal automatically, and
+ * recovery is `butler_goal { action: 'resume' }` — not another "continue" message.
+ * @param goal - goal view from the goals service, or undefined.
+ * @returns a short hint string, or undefined when no resume is indicated.
+ */
+export function goalResumeHint(goal) {
+  if (!goal || typeof goal !== 'object') return undefined
+  const phase = goal.phase
+  if (phase !== 'paused' && phase !== 'active') return undefined
+  const disarmed = goal.activation === 'disarmed'
+  if (phase !== 'paused' && !disarmed) return undefined
+  return `root has a ${phase}${disarmed ? ' (disarmed)' : ''} goal; the user convention is to resume it with `
+    + 'butler_goal { action: "resume" } instead of sending another "继续".'
+}
+
+/**
+ * Parse one DSH Desktop crash report (crash-<time>-<source>.log).
+ *
+ * The report format is written by E:\dsh\resources\app.asar lib/main.js:
+ * header "key: value" lines, an `--- error ---` section, a renderer console
+ * section, and optional auxiliary diagnostics. Only the fields we need are
+ * extracted; unknown sections are ignored.
+ * @param text - the crash report file content.
+ * @returns the parsed facts, or undefined when this is not a crash report.
+ */
+export function parseCrashReport(text) {
+  const raw = String(text ?? '')
+  if (raw.length === 0 || !/^time:\s/m.test(raw)) return undefined
+  const head = raw.split(/\r?\n?--- error ---/)[0]
+  const fields = {}
+  for (const line of head.split(/\r?\n/)) {
+    const match = /^([A-Za-z][A-Za-z ]*?):\s*(.*)$/.exec(line.trim())
+    if (match) fields[match[1].toLowerCase()] = match[2].trim()
+  }
+  const afterError = raw.split(/--- error ---\r?\n/)[1] ?? ''
+  const errorBlock = afterError.split(/\r?\n--- /)[0].trim()
+  const consoleMatch = /--- renderer console[^\r\n]*---\r?\n([\s\S]*?)(?:\r?\n--- |\s*$)/.exec(raw)
+  const consoleText = consoleMatch ? consoleMatch[1].trim() : ''
+  const consoleLines = consoleText.length > 0 && !/^\(no error-level renderer console/.test(consoleText)
+    ? consoleText.split(/\r?\n/).map(line => line.trimEnd()).filter(line => line.trim().length > 0)
+    : []
+  return {
+    time: fields.time,
+    source: fields.source,
+    phase: fields.phase,
+    app: fields.app,
+    platform: fields.platform,
+    electron: fields.electron,
+    node: fields.node,
+    locale: fields.locale,
+    shellPid: fields['shell pid'],
+    error: errorBlock,
+    errorLine: errorBlock.split(/\r?\n/)[0],
+    consoleLines,
+  }
+}
+
+/**
+ * Build the butler alert for one newly seen Desktop crash report.
+ *
+ * Includes host-side context (free memory, largest session logs) and states
+ * plainly what the current DSH build does NOT record (exitCode, renderer
+ * memory, last UI action, non-error console lines).
+ * @param info - parsed report, file name, host memory, largest sessions.
+ * @returns the alert text.
+ */
+export function formatCrashReportNotice({ report, fileName, host, sessions } = {}) {
+  const lines = [`[butler crash report] DSH Desktop 崩溃报告：${String(fileName ?? 'unknown')}`]
+  const when = report?.time ?? 'unknown'
+  lines.push(`时间：${when} · 来源：${report?.source ?? 'unknown'} · 阶段：${report?.phase ?? 'unknown'}`)
+  if (report?.app !== undefined || report?.electron !== undefined) {
+    lines.push(`应用：${report?.app ?? 'unknown'} · Electron ${report?.electron ?? 'unknown'} · Node ${report?.node ?? 'unknown'}`)
+  }
+  lines.push(`错误：${String(report?.errorLine ?? 'unknown').slice(0, 300)}`)
+  const consoleLines = Array.isArray(report?.consoleLines) ? report.consoleLines : []
+  if (consoleLines.length > 0) {
+    lines.push('renderer console（最后 8 行）：')
+    for (const line of consoleLines.slice(-8)) lines.push(`  ${String(line).slice(0, 400)}`)
+  } else {
+    lines.push('renderer console：未捕获到 error 级输出（更像原生/内存层崩溃，而不是 JS 异常）。')
+  }
+  if (host !== undefined) {
+    lines.push(`当前内存：可用 ${host.freeMb} MB / 共 ${host.totalGb} GB`)
+  }
+  if (Array.isArray(sessions) && sessions.length > 0) {
+    lines.push('当前最大的会话日志：' + sessions.slice(0, 5).map(item => `${item.id} ${item.mb} MB`).join('、'))
+  }
+  lines.push('诊断缺口：主进程只记录 render-process-gone 的 reason；exitCode、渲染进程内存、最后 UI 操作与更多 console 级别要改 DSH Desktop（app.asar）后才会有。')
+  lines.push('缓解：不要连续打开超大（>10MB）会话；再次崩溃时记下当时操作并重启 DSH。')
+  return lines.join('\n')
 }
 
 /** Turn the butler's text answer into the official batch, using an offered label when it is one. */
@@ -419,17 +522,6 @@ export function createQuestionWaiter({ signal, timeoutMs, onFinish, now = Date.n
 /** Truncate text, marking the omission. */
 export function truncate(text, limit) {
   return text.length <= limit ? text : `${text.slice(0, limit)}…`
-}
-
-/** Count project plan steps per status. */
-export function countStatuses(steps) {
-  const counts = { pending: 0, inProgress: 0, completed: 0 }
-  for (const step of steps) {
-    if (step.status === 'pending') counts.pending++
-    else if (step.status === 'in_progress') counts.inProgress++
-    else counts.completed++
-  }
-  return counts
 }
 
 /** One-line model route for reports: provider/model[@effort], empty when unset. */
@@ -545,6 +637,23 @@ export function firstTokenStuckDue(stuck, now, thresholdMs) {
 }
 
 /**
+ * Whether a stuck alert was already raised for this session's current turn.
+ *
+ * The in-flight window is recreated on every step and every host retry, so a
+ * per-window flag alone lets one slow turn alert once per step. Callers keep a
+ * `Map<sessionId, turn>` outside those windows; this predicate decides whether
+ * the turn was already reported.
+ * @param alertedTurns - Map keyed by session id, value = last alerted turn.
+ * @param sessionId - the session being scanned.
+ * @param turn - the turn currently in flight (undefined for pre-turn requests).
+ */
+export function stuckAlertAlreadyRaised(alertedTurns, sessionId, turn) {
+  if (turn === undefined || turn === null) return false
+  if (alertedTurns === undefined || alertedTurns === null || typeof alertedTurns.get !== 'function') return false
+  return alertedTurns.get(sessionId) === turn
+}
+
+/**
  * Render the butler alert for one model failure. Only facts the host actually
  * reported are printed; a missing route, status or requestId is omitted rather
  * than shown as "undefined", so the user can trust every field present.
@@ -653,29 +762,36 @@ export function formatInterruptedTurnAlert({ sessionId, code, status, message, r
   lines.push(`本轮失败：${consecutiveErrors} 次（宿主内部重试仍未能恢复，回合已结束）`)
   if (now) lines.push(`时间：${new Date(now).toISOString()}`)
   lines.push(`建议：${failureAdvice(code, status, message)}`)
-  lines.push('（这是自动告警。请转告用户：该会话本轮没产出结果，需要重发或换路由。）')
+  lines.push('（这是自动告警。请转告用户：该会话本轮没产出结果。目标模式下故障会自动停，恢复用 butler_goal resume，'
+    + '不要发「继续」；非目标模式才考虑重发或换路由。子代理不要独立冷唤醒，走其根会话/团队通道。）')
   return lines.join('\n')
 }
 
 /**
  * Render the alert for a request that produced NO token beyond the threshold.
+ * The default threshold is 5 minutes: a slow relay commonly takes 60-90s or
+ * more to answer, so one such stretch is NOT a failure.
  * @param stuck - the in-flight state (provider/model/effort when known).
  * @param sessionId - the stuck session.
  * @param now - detection epoch milliseconds.
  * @returns the alert text queued to the butler.
  */
-export function formatStuckAlert({ sessionId, route, turn, step, startedAt, now }) {
+export function formatStuckAlert({ sessionId, route, turn, step, startedAt, now, thresholdMs }) {
   const seconds = Math.max(0, Math.round((now - startedAt) / 1000))
+  const thresholdMinutes = Number.isFinite(Number(thresholdMs))
+    ? Math.round(Number(thresholdMs) / 60000)
+    : 5
   const lines = [
-    '🚨 模型无响应（疑似卡死）',
+    '🚨 模型长时间无响应（可能是慢，不一定是卡死）',
     `会话：${sessionId}`,
-    `请求已发出 ${seconds} 秒，零 token 返回（宿主自动重试窗口约 60 秒，判断其未能自行恢复）`,
+    `请求已发出 ${seconds} 秒，仍未返回任何 token（当前阈值 ${thresholdMinutes} 分钟）。`,
+    '中转站在高峰期有时要 60–90 秒甚至更久才回第一个 token；单次偏慢属正常，先不要下结论。',
   ]
   if (route) lines.push(`路由：${route}`)
   if (turn !== undefined) lines.push(`位置：turn ${turn} step ${step}`)
   lines.push(`时间：${new Date(now).toISOString()}`)
-  lines.push('建议：打开该会话中断本回合，然后降低 effort 或换模型重试。')
-  lines.push('（本告警只报告，不会中断该会话。）')
+  lines.push('建议：先查该会话是否有进展迹象（新事件/工具调用）；持续多次失败再考虑中断本回合、降低 effort 或换模型。')
+  lines.push('（本告警只报告，不会中断该会话；同一 turn 最多提醒一次。）')
   return lines.join('\n')
 }
 
@@ -730,7 +846,7 @@ export function formatCompletionAlert({ targetSessionId, turn, workspace, messag
     ? '"✅ <任务>: <结果>"（或 "⚠️ <任务>: <缺什么>"）'
     : `逐条列出这 ${count} 项的结果，每行 "✅/⚠️ <任务>: <结果>"`))
   lines.push('不要回答无关问题，也不要等用户来问。')
-  lines.push('核对请读 .butler/evidence/*.md、session-search 或原始会话日志——绝不用 turn outline 预览。')
+  lines.push('核对请用 butler_read_reply 读那个会话的最终回答全文，或直接读原始会话日志——绝不用 turn outline 预览。')
   return lines.join('\n')
 }
 
@@ -1190,7 +1306,7 @@ export function workspaceDeleteProblem({ workspacePath, ownCwd, sessionIds, arch
 
 /**
  * Core tools whose absence means the session cannot do real work. Deliberately
- * EXCLUDES butler_* / plan_* / MCP / working_directory: those are registered on
+ * EXCLUDES butler_* / MCP / working_directory: those are registered on
  * other fibers and survive the failure mode this check detects, so treating
  * their absence the same way would produce noise (different workspaces mount
  * different MCP servers, so an absolute tool count is meaningless).

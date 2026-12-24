@@ -6,25 +6,24 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { zstdCompressSync } from 'node:zlib'
 import {
-  truncate, countStatuses, formatRoute,
+  truncate, formatRoute,
   shouldPruneHealth, shouldPruneDelivered, deliveryDecision,
   observeStatus, runningTimeOf, stallDue, observeTurnStopping, stallNoticeDue,
   memoryPressureProblem, memoryAlertDue,
   decodeSessionLogFrames, assistantMessageText, selectAssistantReplies, clipReplyText,
   LARGE_REPLY_CHARS, SESSION_LOG_FILE,
   workspaceDeleteProblem, butlerIdentityDecision,
-  failureAdvice, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice,
+  failureAdvice, firstTokenStuckDue, stuckAlertAlreadyRaised, formatFailureAlert, formatStuckAlert, formatRecoveryNotice,
   formatCompletionAlert, shortId,
   CORE_TOOLS, toolSetHealth, toolSetAlertDue, formatToolSetAlert,
   toolRepairRefusal, formatToolRepairResult,
   errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter,
   butlerQuestionAnswer, credentialFailure, credentialState,
   modelErrorFromEvent, piAiErrorAdvice, TOOL_CONVENTIONS_SECTION,
-  SESSION_FILES, sessionShortId, sessionFileSkeleton, refreshSessionFileMeta,
-  extractMarkdownSection, handoverStatusSummary, pluginManagerGuardReason,
+  sessionShortId, isSubagentSessionHeader, rootSessionIdOf, subagentColdWakeRefusal, goalResumeHint, parseCrashReport, formatCrashReportNotice, pluginManagerGuardReason,
   resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
   formatRelativeAge, compactWorkspacePath, buildColdSessionRows,
-  sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage,
+  sessionTitleText, sessionTitleFromSummary,
   subagentModelSwitchProblem,
 } from './logic.js'
 
@@ -43,26 +42,12 @@ test('global tool-conventions section is short and keeps the playwright boundary
   assert.match(section.text, /不要起浏览器自动化/)
   assert.match(section.text, /browser_run_code_unsafe/)
   assert.match(section.text, /import\('node:fs'\)/)
-  assert.match(section.text, /## 会话文件约定/)
-  assert.match(section.text, /\.butler\/sessions\/<session-id前8位>\//)
-  assert.match(section.text, /handover\.md/)
-  assert.match(section.text, /只维护一个文件/)
-  assert.match(section.text, /只写自己的/, 'handover ownership: write only your own file')
-  assert.doesNotMatch(section.text, /- `plan\.md`/, 'the old plan.md bullet is gone')
+  assert.doesNotMatch(section.text, /## 会话文件约定/, 'handover conventions are gone')
+  assert.doesNotMatch(section.text, /handover/i)
+  assert.doesNotMatch(section.text, /project_plan|plan_write/, 'plan-keeper guidance is gone')
   assert.match(section.text, /插件重载交给用户（Plugins 页面或重启）/)
   assert.match(section.text, /不要调 `plugin_manager`/)
   assert.ok(section.text.length <= 560, `kept short for every request (${section.text.length} chars)`)
-})
-
-test('conventions point plans at plan-keeper project plans instead of md', () => {
-  const section = TOOL_CONVENTIONS_SECTION.text
-  assert.match(section, /计划不要写进 md/)
-  assert.match(section, /project_plan_\*/)
-  assert.doesNotMatch(section, /plan_write/, 'session-level plan_write was removed')
-  assert.match(section, /用 read\/write\/edit 维护/, 'handover is maintained with plain file tools')
-  assert.doesNotMatch(section, /每个会话只维护两个文件/)
-  assert.doesNotMatch(section, /`plan\.md` —— 计划/)
-  assert.match(section, /不要在工作区根目录或 `\.butler\/evidence\/` 新建散装 md/)
 })
 
 test('subagentModelSwitchProblem refuses routes outside allowedModels and already-broken descriptors', () => {
@@ -125,45 +110,156 @@ test('sessionShortId accepts real ids and rejects path traversal', () => {
   for (const bad of ['../../etc/passwd', 'session-../../etc/passwd', '..\\..\\x', '', undefined, 'session-a/b', 'session-..']) {
     assert.equal(sessionShortId(bad), undefined, `reject ${String(bad)}`)
   }
-  assert.deepEqual([...SESSION_FILES], ['handover'])
-  const retired = retiredPlanFileMessage()
-  assert.match(retired, /project_plan_read\/project_plan_write\/project_plan_update/)
-  assert.match(retired, /read\/write\/edit/)
 })
 
-test('sessionFileSkeleton produces only the handover skeleton; plan is retired', () => {
-  const now = Date.UTC(2026, 11, 14, 12, 0, 0)
-  const sessionId = 'session-1bbea007-7e73-4340-985b-7d38d440f403'
-  const handover = sessionFileSkeleton('handover', { sessionId, title: '测试会话', now })
-  assert.match(handover, /^# 交接 — 测试会话/)
-  assert.match(handover, /- 会话：session-1bbea007-7e73-4340-985b-7d38d440f403/)
-  assert.match(handover, /- 更新：2026-12-14T12:00:00\.000Z/)
-  for (const heading of ['目标', '当前状态', '关键决策', '待办', '坑与失败尝试', '证据']) {
-    assert.match(handover, new RegExp(`^## ${heading}$`, 'm'), `handover section ${heading}`)
+test('handover machinery is gone from the logic module', async () => {
+  const logic = await import('./logic.js')
+  for (const name of ['SESSION_FILES', 'sessionFileSkeleton', 'retiredPlanFileMessage',
+    'refreshSessionFileMeta', 'extractMarkdownSection', 'handoverStatusSummary']) {
+    assert.equal(name in logic, false, `${name} must not be exported any more`)
   }
-  assert.match(handover, /^- 已验证：$/m)
-  assert.match(handover, /^- 未验证：$/m)
-  assert.match(handover, /^- 阻塞：$/m)
-  assert.equal(sessionFileSkeleton('plan', { sessionId, title: '测试会话', now }), '')
-  assert.equal(sessionFileSkeleton('other', {}), '')
 })
 
-test('refreshSessionFileMeta and handoverStatusSummary handle updates and empty status', () => {
-  const sessionId = 'session-1bbea007-x'
-  const skeleton = sessionFileSkeleton('handover', { sessionId, title: '旧标题', now: 0 })
-  assert.equal(handoverStatusSummary(skeleton), '—', 'empty skeleton sections summarize as —')
-  const refreshed = refreshSessionFileMeta(skeleton, 'handover', { title: '新标题', now: 1000 })
-  assert.match(refreshed, /^# 交接 — 新标题/)
-  assert.match(refreshed, /- 更新：1970-01-01T00:00:01\.000Z/)
-  const filled = skeleton
-    .replace('- 已验证：', '- 已验证：单测通过')
-    .replace('- 未验证：', '- 未验证：真机')
-    .replace('- 阻塞：', '- 阻塞：HMR 重载')
-  assert.equal(handoverStatusSummary(filled), '已验证：单测通过；未验证：真机；阻塞：HMR 重载')
-  assert.equal(extractMarkdownSection(filled, '当前状态').includes('单测通过'), true)
-  assert.equal(extractMarkdownSection(filled, '目标'), '')
-  assert.equal(handoverStatusSummary('no heading here'), '—')
-  assert.ok(handoverStatusSummary(`## 当前状态\n- 已验证：${'x'.repeat(400)}`).length <= 161)
+test('isSubagentSessionHeader separates subagents from independent roots', () => {
+  assert.equal(isSubagentSessionHeader({ id: 's1', origin: 'subagent' }), true)
+  assert.equal(isSubagentSessionHeader({ id: 's2', parentSession: 'session-root' }), true)
+  assert.equal(isSubagentSessionHeader({ id: 'root', origin: 'user' }), false)
+  assert.equal(isSubagentSessionHeader({ id: 'root' }), false)
+  assert.equal(isSubagentSessionHeader(undefined), false)
+  assert.equal(isSubagentSessionHeader(null), false)
+})
+
+test('rootSessionIdOf walks the creator chain up to the root', () => {
+  const headers = new Map([
+    ['session-root', { id: 'session-root' }],
+    ['session-mid', { id: 'session-mid', origin: 'subagent', parentSession: 'session-root' }],
+    ['session-leaf', { id: 'session-leaf', origin: 'subagent', parentSession: 'session-mid' }],
+  ])
+  assert.equal(rootSessionIdOf('session-leaf', headers), 'session-root')
+  assert.equal(rootSessionIdOf('session-mid', headers), 'session-root')
+  // A root is not a subagent chain; unknown and cyclic chains resolve to undefined.
+  assert.equal(rootSessionIdOf('session-root', headers), undefined)
+  assert.equal(rootSessionIdOf('session-missing', headers), undefined)
+  const cyclic = new Map([
+    ['a', { id: 'a', parentSession: 'b' }],
+    ['b', { id: 'b', parentSession: 'a' }],
+  ])
+  assert.equal(rootSessionIdOf('a', cyclic), undefined)
+  // Missing intermediate parent also yields undefined (no partial root guess).
+  const broken = new Map([['child', { id: 'child', parentSession: 'gone' }]])
+  assert.equal(rootSessionIdOf('child', broken), undefined)
+  // Plain-object maps work too.
+  assert.equal(rootSessionIdOf('c', { c: { id: 'c', parentSession: 'r' }, r: { id: 'r' } }), 'r')
+  // Real DSH shape: bare child ids with prefixed parentSession (and the reverse).
+  const mixed = new Map([
+    ['session-0a19ea5d-bccb-4daf-917b-98c7d817b835', { id: 'session-0a19ea5d-bccb-4daf-917b-98c7d817b835' }],
+    ['5576e4a8-8b30-40f2-ae2b-04d04c12e50d', {
+      id: '5576e4a8-8b30-40f2-ae2b-04d04c12e50d',
+      origin: 'subagent',
+      parentSession: 'session-0a19ea5d-bccb-4daf-917b-98c7d817b835',
+    }],
+  ])
+  assert.equal(rootSessionIdOf('5576e4a8-8b30-40f2-ae2b-04d04c12e50d', mixed),
+    'session-0a19ea5d-bccb-4daf-917b-98c7d817b835')
+  // Prefixing the lookup input instead of the parent must also resolve.
+  const reversed = new Map([
+    ['root', { id: 'root' }],
+    ['session-child', { id: 'session-child', origin: 'subagent', parentSession: 'root' }],
+  ])
+  assert.equal(rootSessionIdOf('child', reversed), 'root')
+})
+
+test('subagentColdWakeRefusal names the team-membership failure and the route through the root', () => {
+  const withRoot = subagentColdWakeRefusal({ sessionId: 'session-child', rootSessionId: 'session-root', operation: 'compact' })
+  assert.match(withRoot, /refusing to compact subagent session session-child/)
+  assert.match(withRoot, /no active runtime owner/, 'names the actual error users saw')
+  assert.match(withRoot, /session-root/, 'names the root to use instead')
+  assert.match(withRoot, /butler_send now routes subagent briefs through the root/)
+  const withoutRoot = subagentColdWakeRefusal({ sessionId: 'session-child' })
+  assert.match(withoutRoot, /root could not be resolved/)
+  assert.match(withoutRoot, /re-dispatch/)
+})
+
+test('goalResumeHint recommends resuming a paused/disarmed goal instead of another 继续', () => {
+  assert.match(goalResumeHint({ phase: 'paused', activation: 'disarmed' }), /butler_goal \{ action: "resume" \}/)
+  assert.match(goalResumeHint({ phase: 'active', activation: 'disarmed' }), /resume it/)
+  assert.equal(goalResumeHint({ phase: 'active', activation: 'armed' }), undefined)
+  assert.equal(goalResumeHint({ phase: 'complete' }), undefined)
+  assert.equal(goalResumeHint({ phase: 'blocked' }), undefined)
+  assert.equal(goalResumeHint(undefined), undefined)
+})
+
+test('parseCrashReport reads the DSH Desktop crash report sections and ignores absent console output', () => {
+  const sample = [
+    'time: 2026-12-24T20:10:21.031Z',
+    'source: renderer',
+    'phase: running',
+    'app: @deepseek-ai/dsh-desktop 0.2.2-rc.5',
+    'platform: win32 x64',
+    'electron: 44.7.0',
+    'node: 24.21.0',
+    'locale: zh-CN',
+    'shell pid: 20412',
+    '',
+    '--- error ---',
+    'Error: Desktop renderer exited: crashed',
+    '    at WebContents.<anonymous> (file:///E:/dsh/resources/app.asar/lib/main.js:21509:107)',
+    '',
+    '--- renderer console (error level, oldest first) ---',
+    'Sidebar Session opening failed: Error: Session reference "session-715921b8" is released',
+    '',
+    '--- auxiliary diagnostics ---',
+    'whatever',
+  ].join('\n')
+  const parsed = parseCrashReport(sample)
+  assert.equal(parsed.time, '2026-12-24T20:10:21.031Z')
+  assert.equal(parsed.source, 'renderer')
+  assert.equal(parsed.phase, 'running')
+  assert.equal(parsed.electron, '44.7.0')
+  assert.equal(parsed.shellPid, '20412')
+  assert.match(parsed.errorLine, /Desktop renderer exited: crashed/)
+  assert.deepEqual(parsed.consoleLines, ['Sidebar Session opening failed: Error: Session reference "session-715921b8" is released'])
+
+  const noConsole = parseCrashReport(sample.replace(/Sidebar Session[^\n]*/, '(no error-level renderer console output was captured)'))
+  assert.deepEqual(noConsole.consoleLines, [], 'placeholder text is not treated as a console line')
+  assert.equal(parseCrashReport(''), undefined)
+  assert.equal(parseCrashReport('not a crash report'), undefined)
+})
+
+test('formatCrashReportNotice states the raw reason, the diagnostic gap, and the host context', () => {
+  const report = {
+    time: '2026-12-24T20:10:21.031Z',
+    source: 'renderer',
+    phase: 'running',
+    app: '@deepseek-ai/dsh-desktop 0.2.2-rc.5',
+    electron: '44.7.0',
+    node: '24.21.0',
+    errorLine: 'Error: Desktop renderer exited: crashed',
+    consoleLines: [],
+  }
+  const text = formatCrashReportNotice({
+    report,
+    fileName: 'crash-2026-12-24T20-10-21-031Z-renderer.log',
+    host: { freeMb: 4600, totalGb: 15.8 },
+    sessions: [{ id: 'session-6e9ce23d', mb: 13.9 }, { id: 'session-715921b8', mb: 18.9 }],
+  })
+  assert.match(text, /butler crash report/)
+  assert.match(text, /Desktop renderer exited: crashed/)
+  assert.match(text, /未捕获到 error 级输出/, 'no console output is explained, not hidden')
+  assert.match(text, /exitCode/, 'names the missing exitCode fact')
+  assert.match(text, /渲染进程内存/, 'names the missing renderer memory fact')
+  assert.match(text, /可用 4600 MB \/ 共 15\.8 GB/)
+  assert.match(text, /session-6e9ce23d 13\.9 MB/)
+  assert.match(text, /10MB/, 'gives the large-session mitigation')
+  assert.doesNotMatch(text, /undefined|NaN/)
+  // With console lines and no host context the formatter stays clean too.
+  const withConsole = formatCrashReportNotice({
+    report: { ...report, consoleLines: ['first', 'second'] },
+    fileName: 'crash-x.log',
+  })
+  assert.match(withConsole, /renderer console（最后 8 行）/)
+  assert.match(withConsole, /first/)
+  assert.doesNotMatch(withConsole, /undefined/)
 })
 
 test('resolveSessionReference resolves full ids/prefixes and reports ambiguity with candidates', () => {
@@ -352,14 +448,6 @@ const DAY = 24 * HOUR
 test('truncate marks omissions', () => {
   assert.equal(truncate('abc', 5), 'abc')
   assert.equal(truncate('abcdef', 3), 'abc…')
-})
-
-test('countStatuses', () => {
-  const steps = [
-    { status: 'pending' }, { status: 'in_progress' }, { status: 'completed' }, { status: 'completed' },
-  ]
-  assert.deepEqual(countStatuses(steps), { pending: 1, inProgress: 1, completed: 2 })
-  assert.deepEqual(countStatuses([]), { pending: 0, inProgress: 0, completed: 0 })
 })
 
 test('formatRoute handles unset and effort', () => {
@@ -950,12 +1038,15 @@ test('the 2-minute outage scenario: TIMEOUT repeats classify identically and nev
 
 test('firstTokenStuckDue fires only for a request with zero tokens past the threshold', () => {
   const t0 = 1_000_000
-  const THRESHOLD = 90_000
+  const THRESHOLD = 300_000
   const open = { startedAt: t0, alerted: false, chunked: false }
 
-  assert.equal(firstTokenStuckDue(open, t0 + 89_000, THRESHOLD), false, 'not yet past 90s')
-  assert.equal(firstTokenStuckDue(open, t0 + 90_000, THRESHOLD), false, 'exactly at the threshold is not yet due')
-  assert.equal(firstTokenStuckDue(open, t0 + 91_000, THRESHOLD), true, 'past the threshold is stuck')
+  assert.equal(firstTokenStuckDue(open, t0 + 299_000, THRESHOLD), false, 'not yet past 5 minutes')
+  assert.equal(firstTokenStuckDue(open, t0 + 300_000, THRESHOLD), false, 'exactly at the threshold is not yet due')
+  assert.equal(firstTokenStuckDue(open, t0 + 301_000, THRESHOLD), true, 'past the threshold is stuck')
+  // A 90-second silence — the slow-relay case the user reported — must stay quiet.
+  assert.equal(firstTokenStuckDue(open, t0 + 95_000, THRESHOLD), false,
+    'a slow relay answering in 90s is never reported as stuck')
 
   // SLOW is not DEAD: one chunk — even a reasoning token — proves liveness.
   assert.equal(firstTokenStuckDue({ ...open, chunked: true }, t0 + 600_000, THRESHOLD), false,
@@ -1002,7 +1093,7 @@ test('formatFailureAlert omits absent fields instead of printing undefined', () 
   assert.match(text, /余额|充值/, 'still advises on the balance problem')
 })
 
-test('formatStuckAlert names the route and never claims it will interrupt', () => {
+test('formatStuckAlert frames a slow relay as possibly-normal and never claims interruption', () => {
   const startedAt = 1_766_000_000_000
   const text = formatStuckAlert({
     sessionId: 'session-a1824596',
@@ -1011,13 +1102,19 @@ test('formatStuckAlert names the route and never claims it will interrupt', () =
     step: 3,
     startedAt,
     now: startedAt + 95_000,
+    thresholdMs: 300_000,
   })
-  assert.match(text, /疑似卡死/)
+  assert.match(text, /长时间无响应/)
+  assert.match(text, /可能是慢，不一定是卡死/, 'the wording no longer asserts a hang')
   assert.match(text, /95 秒/, 'states how long the request has been silent')
+  assert.match(text, /阈值 5 分钟/, 'names the 5-minute default threshold')
+  assert.match(text, /60–90 秒/, 'acknowledges slow-relay latency as normal')
   assert.match(text, /a\/gpt-6\.2-sol@high/)
   assert.match(text, /turn 12 step 3/)
   assert.match(text, /不会中断/, 'the alert is a report, never an interruption')
-  assert.match(text, /建议：/)
+  assert.match(text, /同一 turn 最多提醒一次/, 'documents the per-turn dedupe')
+  // Without an explicit threshold the text still says 5 minutes.
+  assert.match(formatStuckAlert({ sessionId: 's', startedAt, now: startedAt + 1_000 }), /阈值 5 分钟/)
 })
 
 test('formatRecoveryNotice reports recovery once with the prior failure', () => {
@@ -1054,6 +1151,32 @@ test('a retried request inside one turn does not re-alert (one alert per turn)',
   // The NEXT turn is a new incident and may alert again.
   state = carry(state, { turn: 8, step: 1 })
   assert.equal(firstTokenStuckDue(state, t0 + 91_000, THRESHOLD), true, 'a new turn re-arms')
+})
+
+test('stuckAlertAlreadyRaised dedupes across steps of one turn (the 11-alerts bug)', () => {
+  const alertedTurns = new Map()
+  const scan = (sessionId, turn) => {
+    // Mirrors the index.js scan: the turn map is consulted first, and written
+    // only after the alert is queued. Each step opens a fresh in-flight window.
+    if (stuckAlertAlreadyRaised(alertedTurns, sessionId, turn)) return 'skip'
+    alertedTurns.set(sessionId, turn)
+    return 'alert'
+  }
+
+  // One turn, ten slow steps: exactly one alert.
+  const results = Array.from({ length: 10 }, () => scan('session-pc', 42))
+  assert.deepEqual(results.filter(result => result === 'alert'), ['alert'])
+  assert.equal(results.filter(result => result === 'skip').length, 9)
+
+  // A different session is unaffected; the next turn of the first session alerts again.
+  assert.equal(scan('session-model', 42), 'alert')
+  assert.equal(scan('session-pc', 43), 'alert')
+  assert.equal(scan('session-pc', 43), 'skip')
+
+  // Missing/undefined turns never dedupe (pre-turn requests) and never throw.
+  assert.equal(stuckAlertAlreadyRaised(alertedTurns, 'session-pc', undefined), false)
+  assert.equal(stuckAlertAlreadyRaised(undefined, 'session-pc', 1), false)
+  assert.equal(stuckAlertAlreadyRaised(alertedTurns, 'unknown', 1), false)
 })
 
 // ---------------------------------------------------------------------------
@@ -1094,6 +1217,10 @@ test('four briefs completing in ONE turn produce exactly ONE alert', () => {
   assert.match(text, /session-a1824596/, 'names the session')
   assert.match(text, /turn 4/, 'names the turn')
   assert.match(text, /逐条列出这 4 项/, 'asks for one result line per brief')
+  // Post-trim verification guidance: the old ".butler/evidence/*.md" +
+  // "session-search" hint predates the removal of handover and butler_read_reply.
+  assert.match(text, /butler_read_reply/, 'points at the full-reply tool')
+  assert.doesNotMatch(text, /\.butler\/evidence|session-search/, 'stale verification hints are gone')
 })
 
 test('the merged alert does NOT embed the original brief text', () => {
@@ -1176,14 +1303,14 @@ test('toolSetHealth: a complete set is ok regardless of total size', () => {
 
 test('toolSetHealth reproduces the real 8ff256ba incident tool set', () => {
   // Verbatim shape from session-8ff256ba seq=2068 (04:50:51): every dsh-tool-*
-  // gone, butler_* / plan-keeper / MCP / working_directory intact.
+  // gone, butler_* / MCP / working_directory intact.
   const incident = [
     'butler_answer_question', 'butler_archive_session', 'butler_compact', 'butler_delete_workspace',
     'butler_list_archived', 'butler_models', 'butler_new_session', 'butler_report',
     'butler_restore_session', 'butler_send', 'butler_set_model', 'butler_set_team',
     'list_mcp_resource_templates', 'list_mcp_resources', 'load_workspace_dependencies',
     'mcp__playwright__browser_click', 'mcp__playwright__browser_close', 'mcp__playwright__browser_snapshot',
-    'plan_read', 'plan_write', 'project_plan_read', 'project_plan_update', 'working_directory',
+    'working_directory',
   ]
   const health = toolSetHealth(incident)
   assert.equal(health.ok, false)
@@ -1330,6 +1457,9 @@ test('formatInterruptedTurnAlert carries the facts the user needs to act', () =>
   assert.match(text, /turn 7/)
   assert.match(text, /本轮失败：1 次/)
   assert.match(text, /建议：/, 'carries actionable advice')
+  assert.match(text, /butler_goal resume/, 'goal-mode recovery is named')
+  assert.match(text, /不要发「继续」/, 'the old send-continue reflex is called out')
+  assert.match(text, /子代理不要独立冷唤醒/, 'subagent cold-wake rule is repeated')
   assert.doesNotMatch(text, /NaN|undefined/)
 })
 

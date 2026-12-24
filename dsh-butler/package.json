@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-butler",
-  "version": "0.3.0",
+  "version": "0.4.4",
   "private": true,
-  "description": "Super Butler: global progress reports, cross-session brief delivery, final-reply reading, and model-failure alerts above project leads. Butler tools are hidden from non-butler sessions; a system-memory sentinel warns before renderer OOM.",
+  "description": "Super Butler: global progress reports, cross-session brief delivery, final-reply reading, model-failure alerts, and Desktop crash-report watcher above project leads. Cold subagent briefs are routed through the root subagent tree; the stuck-request alert defaults to five minutes and fires once per (session, turn). Butler tools are hidden from non-butler sessions; a system-memory sentinel warns before renderer OOM.",
   "type": "module",
   "exports": {
     ".": "./index.js",

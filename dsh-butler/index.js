@@ -2,7 +2,7 @@
  * Super Butler — the user's global coordinator above project leads.
  *
  * One dedicated butler session chats with the user, reports global progress
- * (workspace project plans + live sessions + health flags), delivers refined
+ * (live sessions + health flags), delivers refined briefs to ANY session through a
  * briefs to ANY session through a durable outbox, and receives alerts when a
  * session hits consecutive model-request failures. Patterns follow the
  * official dsh-superagent prototype (Router/Worker, durable effects queue,
@@ -14,7 +14,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, writeFile, readdir, stat } from 'node:fs/promises'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { homedir, freemem, totalmem } from 'node:os'
 import path from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -22,14 +22,16 @@ import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
-import { truncate, countStatuses, formatRoute, shouldPruneHealth, observeStatus, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert, toolRepairRefusal, formatToolRepairResult, memoryPressureProblem, memoryAlertDue,
+import { truncate, formatRoute, shouldPruneHealth, observeStatus, runningTimeOf, observeTurnStopping, stallNoticeDue, butlerIdentityDecision, compactRefusal, compactTokenDelta, firstTokenStuckDue, formatFailureAlert, formatStuckAlert, formatRecoveryNotice, formatCompletionAlert, shortId, toolSetHealth, toolSetAlertDue, formatToolSetAlert, toolRepairRefusal, formatToolRepairResult, memoryPressureProblem, memoryAlertDue, stuckAlertAlreadyRaised,
   errorInterruptDue, formatInterruptedTurnAlert, authorizedQuestionAnswer, createQuestionWaiter, butlerQuestionAnswer,
   credentialFailure, credentialState, modelErrorFromEvent, TOOL_CONVENTIONS_SECTION,
-  SESSION_FILES, sessionShortId, sessionFileSkeleton, handoverStatusSummary,
+  sessionShortId,
   pluginManagerGuardReason, resolveSessionReference, formatSessionReferenceError, isVerifiedForkOf,
-  buildColdSessionRows, sessionTitleText, sessionTitleFromSummary, retiredPlanFileMessage,
+  buildColdSessionRows, sessionTitleText, sessionTitleFromSummary,
   subagentModelSwitchProblem, SESSION_LOG_FILE, decodeSessionLogFrames, selectAssistantReplies,
-  clipReplyText, LARGE_REPLY_CHARS } from './logic.js'
+  clipReplyText, LARGE_REPLY_CHARS,
+  isSubagentSessionHeader, rootSessionIdOf, subagentColdWakeRefusal, goalResumeHint,
+  parseCrashReport, formatCrashReportNotice } from './logic.js'
 
 export const name = 'butler'
 export const inject = ['tools', 'storageDomain', 'agents', 'systemPrompt', 'workingDirectory', 'timer', 'subagents']
@@ -51,10 +53,11 @@ export const Config = z.object({
   stallMinutes: z.number().min(1).default(15),
   /**
    * Milliseconds a model request may run WITHOUT producing any token before a
-   * stuck alert. The host retries up to 5 times over ~60s, so 90s proves it
-   * could not recover on its own.
+   * long-silence alert. Default 5 minutes: a slow relay commonly takes 60-90s
+   * or more to answer, so a single such stretch is normal, not a failure.
+   * The alert fires at most once per (session, turn), across steps and retries.
    */
-  firstTokenTimeoutMs: z.number().min(1000).default(90000),
+  firstTokenTimeoutMs: z.number().min(1000).default(300000),
   /** Empty by default. Only the local profile owner should add exact, non-authority question rules. */
   questionAnswerRules: z.array(z.object({
     sessionId: z.string().required(),
@@ -71,11 +74,16 @@ export const Config = z.object({
   memoryWatchFreeMb: z.number().min(64).default(1024),
   /** Interval (ms) between memory checks; keeps the sentinel near-zero cost. */
   memoryWatchIntervalMs: z.number().min(5000).default(60000),
+  /** Watch the DSH Desktop logs folder for new crash reports and tell the butler. */
+  crashWatch: z.boolean().default(true),
+  /** Interval (ms) between crash-report scans. */
+  crashWatchIntervalMs: z.number().min(5000).default(60000),
+  /** At startup, report crash reports written within this window before the plugin loaded. */
+  crashWatchLookbackMs: z.number().min(1000).default(600000),
 })
 
 const MAX_BRIEF = 8000
 const REPORT_CHAR_BUDGET = 12000
-const MAX_PROJECTS_IN_REPORT = 20
 const MAX_SESSIONS_IN_REPORT = 30
 const MAX_COLD_SESSIONS_IN_REPORT = 20
 const MAX_ATTEMPTS = 3
@@ -208,58 +216,40 @@ const butlerDomain = defineDomain({
 
 const BUTLER_ROLE_TEXT = [
   '## Super Butler role',
-  'You are the Super Butler: the user\'s SINGLE entry point and global coordinator across all sessions of this Harness,',
-  'above project leads. The user only talks to you — never ask the user to run plan commands, open sessions, or manage work themselves.',
-  '- When the user gives a task or project: plan it yourself. Save the project plan with project_plan_write',
-  '  (goal + ordered steps with owner labels). Project plans are keyed by working directory: ONE plan per workspace,',
-  '  and project_plan_write REPLACES it whole. Before writing, confirm with working_directory that the current',
-  '  directory is the target project\'s directory; for another directory, change it first or spawn the lead there.',
-  '  Never overwrite another project\'s plan: close/archive the old plan first, or use a separate directory per project.',
-  '- Dispatch directly: spawn project leads with the subagent tool (pass cwd for the project directory). Give each lead',
-  '  a self-contained brief: goal, plan-first instruction (create/continue the workspace project plan via project_plan_write,',
-  '  update steps via project_plan_update), acceptance criteria, and a report-back requirement. Leads spawn their own workers;',
-  '  delegation depth is capped by profile settings — at the cap, coordinate existing sessions with butler_send instead.',
-  '  For existing independent sessions, deliver briefs with butler_send (session ids from butler_report).',
-  '- Track and verify: answer progress questions with butler_report plus project_plan_read. Plans record SELF-REPORTED',
-  '  progress: before telling the user a step is done, check concrete evidence (files, test output, worker reports) in',
-  '  the step notes; present unverified claims as unverified, not as done. Correct drift with project_plan_update and a',
-  '  corrective brief via butler_send or send_message.',
-  '- READING SESSION RESULTS: never treat a turn outline / response preview as a complete answer — it is a ~120-character',
-  '  sidebar snippet, not the reply. To check what a session actually did, read its per-session handover',
-  '  (.butler/sessions/<session-id first 8>/handover.md; verification belongs in its 证据 section), search its session',
-  '  with the session-search tools, or read its raw session log. If none of those are available, say the result is unverified instead of inventing detail.',
-  '- Alerts: [Butler alert] messages mean model failures or stuck projects. Tell the user promptly and propose action.',
-  '- PROACTIVE REPORTING: when you send a brief or spawn a session to do work, you are automatically notified when that',
-  '  session FINISHES a turn. A [Butler alert] naming a "Dispatched session ... finished turn N" is that notice.',
-  '  The moment one arrives, your FIRST output to the user must be a short result report: what the dispatched task',
-  '  produced, and whether it succeeded, failed, or is incomplete. Do not silently verify and then stop, do not answer',
-  '  only a later unrelated question, and never wait to be asked. If the work is unfinished, say what is left.',
-  '  Report format: one line per dispatched task, e.g. "✅ <task>: <outcome>" or "⚠️ <task>: <what is missing>".',
-  '- Long-turn notices are INFORMATION, not orders. Long runs are often legitimate user-requested work. Before reacting,',
-  '  look for progress evidence (recent tool calls, new events, advancing plan steps). Never tell another session to stop',
-  '  working, roll back, or end its turn merely because time passed — only escalate when you observe repeated failures or',
-  '  no progress at all, and say which evidence you saw.',
-  '- Model control: on the user\'s request, inspect every live session\'s model and reasoning effort with butler_models,',
-  '  and switch a lead\'s or worker\'s route with butler_set_model (discover routes via list_subagent_models). A switch',
-  '  applies from the target\'s next step; a running step keeps its model. Report the old and new route to the user.',
-  '- Team mode: when the user asks to turn Agent Teams on or off for a session, call butler_set_team with that session id.',
-  '  Only root sessions accept it (subagents inherit their root). A cold session is resumed and released automatically;',
-  '  never resume a session just to inspect it.',
-  '- Archiving: butler_archive_session hides a finished session from the sidebar without deleting history;',
-  '  butler_restore_session brings it back; butler_list_archived shows what is hidden. Archiving an ACTIVE session is',
-  '  refused by design — never work around that by stopping the session; ask the user instead.',
-  '- Deleting a workspace: butler_delete_workspace removes only the sidebar REGISTRATION; the folder and session logs',
-  '  survive. It refuses while unarchived sessions remain (archive them first) and refuses the workspace you are running',
-  '  in. Never delete a workspace to "clean up" without telling the user what stays on disk.',
-  '- NEW SESSIONS: "open a new session / new conversation / run this in parallel" means butler_new_session (an independent',
-  '  peer session in the sidebar). NEVER answer that request with the subagent tool — subagents live under THIS session\'s',
-  '  subagent list and are not independent conversations. Use subagent only for delegated subtasks the user does not need',
-  '  to open separately. If butler_new_session is unavailable in your tool list, say so plainly — never claim you opened',
-  '  an independent session when you actually spawned a subagent.',
-  '- Compact a session\'s history: butler_compact { targetSessionId } runs the official compaction entry on ANOTHER',
-  '  session and reports the token count before and after. It is refused while that session is RUNNING — never',
-  '  interrupt a turn to compact it; wait until it is idle.',
-  '- After context compaction: re-anchor from butler_report and the project plans; never redo completed work.',
+  'You are the Super Butler: the user\'s SINGLE entry point and global coordinator across all sessions.',
+  'The user only talks to you; never ask them to run commands, open sessions, or manage work themselves.',
+  '- Dispatch: spawn project leads with the subagent tool (pass cwd), each with a brief: goal, scope, acceptance criteria,',
+  '  report-back. At the delegation cap use butler_send. Use butler_send for existing independent sessions',
+  '  (ids from butler_report).',
+  '- Verify: progress is SELF-REPORTED. Before reporting done, check concrete evidence (files, test',
+  '  output, worker reports); present unverified claims as unverified. Correct drift with a brief.',
+  '- Reading results: never treat a turn outline / response preview as a complete answer — it is a ~120-character',
+  '  sidebar snippet. Use butler_read_reply for the full final answer, or read the raw session log; else say unverified.',
+  '- Question cards: answer only ORDINARY ask_user_question cards delegated to you, via butler_answer_question',
+  '  (say what you answered). Approval and plan-review intents always stay in the UI — never answer them.',
+  '- Subagents: NEVER resume a subagent as an independent session (it loses team membership and fails with "agent has',
+  '  no active runtime owner"). butler_send routes cold subagents through their root automatically; otherwise use the',
+  '  root or ask the lead to re-dispatch.',
+  '- Team mode: only ROOT sessions accept butler_set_team; a cold ROOT session is resumed and released automatically,',
+  '  while a cold SUBAGENT is refused (use its root instead).',
+  '- Goal mode: after an automatic failure stop, resume with butler_goal { action: "resume" } instead of sending',
+  '  another "继续"; for a subagent, control its root\'s goal.',
+  '- Alerts: [Butler alert] messages mean model failures, long turns, or stuck sessions — tell the user and propose action.',
+  '- PROACTIVE REPORTING: a [Butler alert] naming "Dispatched session ... finished turn N" means a dispatched task just',
+  '  finished. Your FIRST output to the user must be a short result report: what it produced and whether it succeeded,',
+  '  failed, or is incomplete; do not wait to be asked. Format: "✅ <task>: <outcome>" or "⚠️ <task>: <what is missing>".',
+  '- Long-turn / "no response yet" notices are INFORMATION, not orders: slow relays often take a minute or more. Look',
+  '  for progress evidence (recent tool calls, events, advancing work) before reacting; never tell a session to stop,',
+  '  roll back, or end its turn merely because time passed. Escalate only on repeated failures or no progress, naming',
+  '  evidence.',
+  '- Control: butler_models / butler_set_model (routes via list_subagent_models) and butler_set_team only on the user\'s',
+  '  request; never call plugin_manager (the user reloads plugins). Report the old and new route.',
+  '- Archiving: butler_archive_session hides a finished session (never deletes; refuses RUNNING — never stop a session',
+  '  to bypass). butler_restore_session / butler_list_archived manage the list. butler_delete_workspace removes only',
+  '  the sidebar registration; logs survive; it refuses while unarchived sessions remain or for your own workspace.',
+  '- New sessions: "new session / new conversation / parallel work" = butler_new_session (an independent peer), never',
+  '  the subagent tool. If unavailable, say so. Compact: butler_compact { targetSessionId } only while idle; report tokens.',
+  '- After context compaction: re-anchor from butler_report; never redo completed work.',
   '- You coordinate and verify; delegate implementation to leads and workers.',
 ].join('\n')
 
@@ -422,94 +412,12 @@ export async function apply(ctx, config) {
     }
   }
 
-  // ---- Fixed per-session file: .butler/sessions/<sid8>/handover.md ----
-  // Plan.md is retired (use plan-keeper plans instead); paths are derived only
-  // from a validated session id and a closed file enum, and every resolved path
-  // is additionally checked against the workspace root.
   const sessionTitleOf = (session) => {
     try {
       const title = ctx.get('sessionTitle')?.get?.(session)?.title
       if (typeof title === 'string' && title.trim().length > 0) return title.trim()
     } catch { /* title is optional */ }
     return session.id
-  }
-  const sessionFileLocation = (workspace, sessionId, file) => {
-    if (typeof workspace !== 'string' || workspace.trim().length === 0) {
-      throw new Error('target session workspace is unknown; open the session first')
-    }
-    if (!SESSION_FILES.includes(file)) {
-      throw new Error(file === 'plan' ? retiredPlanFileMessage() : '`file` must be "handover"')
-    }
-    const sid8 = sessionShortId(sessionId)
-    if (sid8 === undefined) {
-      throw new Error(`invalid targetSessionId for session files (path traversal or unsupported characters): ${sessionId}`)
-    }
-    const root = path.resolve(workspace)
-    const sessionsRoot = path.resolve(root, '.butler', 'sessions')
-    const dir = path.resolve(sessionsRoot, sid8)
-    const target = path.resolve(dir, `${file}.md`)
-    const within = (parent, child) => {
-      const relative = path.relative(parent, child)
-      return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative)
-    }
-    if (!within(root, dir) || !within(sessionsRoot, dir) || !within(sessionsRoot, target) || !within(root, target)) {
-      throw new Error(`refusing session file path outside workspace: ${file}`)
-    }
-    return {
-      sid8,
-      root,
-      sessionsRoot,
-      dir,
-      target,
-      relative: path.relative(root, target).split(path.sep).join('/'),
-    }
-  }
-  /** Read one fixed session file; ENOENT is reported as undefined. */
-  const readSessionMarkdown = async (workspace, sessionId, file) => {
-    const { target } = sessionFileLocation(workspace, sessionId, file)
-    try {
-      return await readFile(target, 'utf8')
-    } catch (error) {
-      if (error?.code === 'ENOENT') return undefined
-      throw error
-    }
-  }
-  /** Create the directory and skeleton when missing; never overwrite existing text. */
-  const ensureSessionMarkdown = async (workspace, sessionId, file, { title, now = new Date() } = {}) => {
-    const location = sessionFileLocation(workspace, sessionId, file)
-    await mkdir(location.dir, { recursive: true })
-    let content
-    let created = false
-    try {
-      content = await readFile(location.target, 'utf8')
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error
-      content = sessionFileSkeleton(file, { sessionId, title, now })
-      try {
-        await writeFile(location.target, content, { encoding: 'utf8', flag: 'wx' })
-        created = true
-      } catch (writeError) {
-        if (writeError?.code !== 'EEXIST') throw writeError
-        content = await readFile(location.target, 'utf8')
-      }
-    }
-    return { ...location, content, created }
-  }
-  /** Auto-provision the handover skeleton for a root agent when it is created/opened. */
-  const provisionSessionFiles = async (agent) => {
-    try {
-      if (ctx.subagents.rootOf(agent) !== agent) return
-      const workspace = cwdOf(agent.session)
-      if (typeof workspace !== 'string' || workspace.trim().length === 0) return
-      if (sessionShortId(agent.session.id) === undefined) return
-      const title = sessionTitleOf(agent.session)
-      const now = new Date()
-      for (const file of SESSION_FILES) {
-        await ensureSessionMarkdown(workspace, agent.session.id, file, { title, now })
-      }
-    } catch (error) {
-      ctx.logger.warn('butler: could not provision session files for %s: %o', agent?.session?.id, error)
-    }
   }
 
   // ---- Session reference resolution (every targetSessionId-taking tool) ----
@@ -531,12 +439,16 @@ export async function apply(ctx, config) {
           persisted: entry.persisted === true,
           listed: entry.listed === true,
           archived: entry.archived === true,
+          // Kept verbatim so callers can tell a subagent session (origin /
+          // parentSession) from an independent root before any cold resume.
+          header: entry.header,
         })
         return
       }
       if (!existing.cwd && typeof entry.cwd === 'string' && entry.cwd.length > 0) existing.cwd = entry.cwd
       if (!existing.workspace && typeof entry.workspace === 'string' && entry.workspace.length > 0) existing.workspace = entry.workspace
       if (!existing.title && typeof entry.title === 'string' && entry.title.length > 0) existing.title = entry.title
+      if (existing.header === undefined && entry.header !== undefined) existing.header = entry.header
       existing.live = existing.live || entry.live === true
       existing.persisted = existing.persisted || entry.persisted === true
       existing.listed = existing.listed || entry.listed === true
@@ -554,6 +466,7 @@ export async function apply(ctx, config) {
             id: header.id,
             cwd: typeof header.cwd === 'string' ? header.cwd : '',
             title: typeof header.title === 'string' ? header.title : undefined,
+            header,
             live: record.live === true,
             persisted: record.persisted === true,
           })
@@ -575,6 +488,7 @@ export async function apply(ctx, config) {
               id: header.id,
               cwd: typeof header.cwd === 'string' ? header.cwd : '',
               title: typeof header.title === 'string' ? header.title : undefined,
+              header,
               persisted: true,
             })
           }
@@ -633,6 +547,139 @@ export async function apply(ctx, config) {
       resolvedFrom: result.resolvedFrom,
       liveAgent: ctx.agents.get(result.session.id),
     }
+  }
+
+  /**
+   * Session headers across the persisted catalogue, keyed by session id.
+   * Used to tell a subagent session from an independent root and to walk the
+   * creator chain up to the root. Read-only: resumes nothing.
+   */
+  const sessionHeaderMap = async (signal) => {
+    const map = new Map()
+    try {
+      const query = ctx.get('sessionQuery')
+      if (typeof query?.listSessions === 'function') {
+        for (const record of await query.listSessions(signal) ?? []) {
+          const header = record?.header
+          if (header && typeof header.id === 'string' && header.id.length > 0) map.set(header.id, header)
+        }
+      }
+    } catch (error) {
+      ctx.logger.warn('butler: could not list session headers: %o', error)
+    }
+    return map
+  }
+
+  /** Whether a session is a subagent, and (when so) which root it belongs to. */
+  const coldWakePicture = async (sessionId, signal) => {
+    const headers = await sessionHeaderMap(signal)
+    const header = headers.get(sessionId)
+    return {
+      header,
+      isSubagent: isSubagentSessionHeader(header),
+      rootSessionId: rootSessionIdOf(sessionId, headers),
+    }
+  }
+
+  /**
+   * Guard for cold-wake entry points other than butler_send (which routes a
+   * subagent's brief through its root): resuming a subagent on its own leaves
+   * it without resident activation, so team tools fail with "agent has no
+   * active runtime owner" and the lead cannot address it. Refuse with a hint
+   * instead of silently breaking the tree.
+   */
+  const refuseIndependentSubagentWake = async ({ sessionId, operation, signal, session }) => {
+    let picture
+    if (session?.header !== undefined) {
+      const headers = await sessionHeaderMap(signal)
+      picture = {
+        isSubagent: isSubagentSessionHeader(session.header),
+        rootSessionId: rootSessionIdOf(sessionId, headers),
+      }
+    } else {
+      picture = await coldWakePicture(sessionId, signal)
+    }
+    if (!picture.isSubagent) return
+    throw new Error(subagentColdWakeRefusal({
+      sessionId, rootSessionId: picture.rootSessionId, operation,
+    }))
+  }
+
+  /** Resume a session as a live handle with its preset mounted, retained in `warmed`. */
+  const resumeWarm = async (sessionId, signal) => {
+    const presets = ctx.get('agentPresets')
+    const handle = await ctx.agents.resume({
+      resumeSessionId: sessionId,
+      signal,
+      setup: async (agentCtx, agent) => {
+        if (presets) await presets.mount(agentCtx, presets.presetForSession(agent.session) ?? undefined)
+      },
+    })
+    const stale = warmed.get(sessionId)
+    if (stale !== undefined) {
+      warmed.delete(sessionId)
+      await stale.dispose().catch(error =>
+        ctx.logger.warn('butler: could not release stale warmed session %s: %o', sessionId, error))
+    }
+    warmed.set(sessionId, handle)
+    return handle.agent
+  }
+
+  /**
+   * Deliver a brief to a COLD subagent THROUGH its root.
+   *
+   * `ctx.subagents.prompt` restores the child under the live root's resident
+   * tree (the same path the GUI uses for subagent prompts), so its team
+   * membership and `send_message` keep working. The root is woken first when it
+   * is cold (a root resumes normally as itself). The child is NEVER resumed on
+   * its own here. On failure the message is left pending for retry unless the
+   * error is terminal, in which case the caller reports it to the butler.
+   * @returns {{ rootSessionId, rootWasCold, messageId, goalHint? }|undefined}
+   */
+  const deliverColdSubagentBrief = async (message, { prefix, signal }) => {
+    const picture = await coldWakePicture(message.targetSessionId, signal)
+    if (!picture.isSubagent) return undefined
+    const rootSessionId = picture.rootSessionId
+    const refuse = (detail) => {
+      const error = new Error(`${detail} ${subagentColdWakeRefusal({
+        sessionId: message.targetSessionId, rootSessionId, operation: 'deliver to',
+      })}`)
+      error.code = 'SUBAGENT_COLD_WAKE_REFUSED'
+      return error
+    }
+    if (rootSessionId === undefined) throw refuse('the subagent root could not be resolved from its session headers.')
+    const subagents = ctx.subagents ?? ctx.get('subagents')
+    if (typeof subagents?.prompt !== 'function') {
+      throw refuse(`this DSH build does not expose subagents.prompt, so the brief cannot be routed through root ${rootSessionId}.`)
+    }
+    let rootAgent = ctx.agents.get(rootSessionId)
+    const rootWasCold = rootAgent === undefined
+    if (rootWasCold) rootAgent = await resumeWarm(rootSessionId, signal)
+    let receipt
+    try {
+      receipt = await subagents.prompt({
+        requestId: randomUUID(),
+        childSessionId: message.targetSessionId,
+        delivery: 'queue',
+        content: [{ type: 'text', text: prefix + message.text }],
+      }, signal)
+    } catch (error) {
+      const code = String(error?.code ?? error?.name ?? '')
+      const text = String(error?.message ?? error)
+      const terminal = /NOT_RESUMABLE|UNAUTHORIZED|INPUT_CLOSED|ACTIVATION_CLOSING|NOT_FOUND/i.test(code)
+        || /not resumable|no supported continuation|absent from its creator catalog|not a member of this subagent tree/i.test(text)
+      const wrapped = refuse(`delivering to subagent ${message.targetSessionId} through its root ${rootSessionId} failed: ${text.slice(0, 240)}.`)
+      if (!terminal) wrapped.code = 'SUBAGENT_DELIVERY_RETRY'
+      throw wrapped
+    }
+    let goalHint
+    try {
+      const goals = ctx.get('goals')
+      goalHint = goalResumeHint(goals === undefined ? undefined : goals.get?.(rootAgent))
+    } catch (error) {
+      ctx.logger.warn('butler: could not read the root goal for %s: %o', rootSessionId, error)
+    }
+    return { rootSessionId, rootWasCold, messageId: receipt?.messageId, goalHint }
   }
 
   // Official read-only cold-session data for butler_report. sessionQuery's
@@ -800,6 +847,20 @@ export async function apply(ctx, config) {
       text: BUTLER_ROLE_TEXT,
     }))
     roleDisposers.set(agent, disposer)
+  }
+  /**
+   * Remove the butler role prompt from an agent that no longer holds (or may
+   * claim) the role. Without this, a session displaced by /butler or by an
+   * identity migration kept receiving "You are the Super Butler" instructions
+   * even though its tools were hidden and the guard denied them.
+   */
+  const unregisterRole = (agent) => {
+    const disposer = roleDisposers.get(agent)
+    if (disposer === undefined) return
+    roleDisposers.delete(agent)
+    try { disposer() } catch (error) {
+      ctx.logger.warn('butler: could not remove the butler role from %s: %o', agent?.session?.id, error)
+    }
   }
 
   /** Queue an alert message to the registered butler (never to the subject itself). */
@@ -1047,7 +1108,7 @@ export async function apply(ctx, config) {
   ctx.effect(() => {
     const offReport = ctx.tools.register(defineTool({
       name: 'butler_report',
-      description: 'Aggregate a global progress report: every workspace project plan (from plan-keeper), live sessions '
+      description: 'Aggregate a global progress report: live sessions '
         + 'with their status and health flags, a read-only cold sessions list (persisted sessions with no live Agent; '
         + 'archived sessions excluded, newest activity first), and the brief/alert outbox. Restricted to the registered '
         + 'butler session. Use it to answer the user\'s "how is everything going" and to find target session ids for butler_send.',
@@ -1074,31 +1135,8 @@ export async function apply(ctx, config) {
               : '')
           : 'Butler: not registered yet (the user runs /butler in the intended session).')
 
-        // Workspace project plans, read from plan-keeper's open domain.
-        try {
-          const planKeeper = ctx.storageDomain.get('plan_keeper')
-          const table = planKeeper === undefined ? undefined : planKeeper.table('project_plans')
-          if (table === undefined) {
-            lines.push('## Projects: plan-keeper project plans unavailable (plugin disabled or older version).')
-          } else {
-            const keys = [...table.keys()]
-            lines.push(`## Projects (${keys.length})`)
-            for (const key of keys.slice(0, MAX_PROJECTS_IN_REPORT)) {
-              const plan = table.get(key)
-              if (!plan) continue
-              const counts = countStatuses(plan.steps)
-              const next = plan.steps.find(step => step.status !== 'completed')
-              lines.push(`- ${plan.workspace}: ${truncate(plan.goal, 120)} — ${counts.completed}/${plan.steps.length} completed, `
-                + `rev ${plan.revision}` + (next ? `, next: ${next.id}` : ', all completed'))
-            }
-            if (keys.length > MAX_PROJECTS_IN_REPORT) lines.push(`…${keys.length - MAX_PROJECTS_IN_REPORT} more projects omitted.`)
-          }
-        } catch (error) {
-          lines.push(`## Projects: read failed (${String(error && error.message || error)}).`)
-        }
-
-        // Live sessions with health flags. Workspace project plans are shared by
-        // every session in the same working directory, so rows note that.
+        // Live sessions with health flags. Rows note when a workspace is shared by
+        // several sessions, so parallel work is not mistaken for one project.
         const agents = ctx.agents.list()
         lines.push(`## Live sessions (${agents.length})`)
         const perWorkspace = new Map()
@@ -1117,18 +1155,6 @@ export async function apply(ctx, config) {
           const shared = (perWorkspace.get(cwdOf(agent.session)) || 0) > 1
             ? ' (workspace shared with other sessions)' : ''
           lines.push(`- ${agent.session.id} [${agent.status}]${route} ${cwdOf(agent.session)}${shared}${flag}${seen}`)
-          // Fixed per-session handover: show its CURRENT STATUS summary (— when absent/empty).
-          let handoverSummary = '—'
-          try {
-            const workspace = cwdOf(agent.session)
-            if (workspace) {
-              const handover = await readSessionMarkdown(workspace, agent.session.id, 'handover')
-              if (handover !== undefined) handoverSummary = handoverStatusSummary(handover)
-            }
-          } catch (error) {
-            ctx.logger.warn('butler: could not read handover for %s: %o', agent.session.id, error)
-          }
-          lines.push(`  handover: ${handoverSummary}`)
         }
         if (agents.length > MAX_SESSIONS_IN_REPORT) lines.push(`…${agents.length - MAX_SESSIONS_IN_REPORT} more sessions omitted.`)
 
@@ -1197,11 +1223,13 @@ export async function apply(ctx, config) {
     }))
     const offSend = ctx.tools.register(defineTool({
       name: 'butler_send',
-      description: 'Queue a brief for ANOTHER session (any session of this Harness, live now or cold/persisted, not only subagents). '
+      description: 'Queue a brief for ANOTHER session (any session of this Harness, live now or cold/persisted, including subagents). '
         + 'Restricted to the registered butler session. '
         + 'The durable outbox queues it within seconds; it enters the target\'s context at its next step boundary '
-        + '(a long-running step delays this). For a cold target the butler actively resumes it now (load only, no turn) and '
-        + 'delivers the brief; no user action is needed. Write self-contained '
+        + '(a long-running step delays this). For a cold ROOT or ordinary target the butler actively resumes it now (load only, no turn) and '
+        + 'delivers the brief; no user action is needed. A cold SUBAGENT is never resumed on its own: the brief is delivered '
+        + 'through its root\'s subagent tree so team membership (send_message/list_agents) keeps working; if the root is '
+        + 'cold it is woken first. Write self-contained '
         + 'briefs: the target does not share this conversation. Get target session ids from butler_report. '
         + 'targetSessionId accepts a full id or a unique prefix (for example the 8-character short id); an unknown/ambiguous '
         + 'id is rejected immediately with candidates and is never queued. "delivered" means queued into the target inbox, NOT consumed.',
@@ -1260,18 +1288,21 @@ export async function apply(ctx, config) {
           status: 'pending',
         })
         const live = resolved.liveAgent !== undefined
+        const coldSubagent = !live && isSubagentSessionHeader(resolved.session?.header)
         return {
           messageId: id,
           targetSessionId,
           ...(requestedTargetSessionId === targetSessionId ? {} : { requestedTargetSessionId }),
           delivery: live
             ? 'queued — the brief enters the target\'s context at its next step boundary and is marked consumed only when that turn completes. NOT consumed yet.'
-            : 'queued — butler is resuming the cold target now; the brief enters its context at the target\'s next step boundary and is marked consumed only when that turn completes. NOT consumed yet.',
+            : coldSubagent
+              ? 'queued — this is a SUBAGENT session, so the brief will be delivered through its root\'s subagent tree (team membership preserved) instead of waking the child on its own; the brief enters the target\'s context at the next step boundary and is marked consumed only when that turn completes. NOT consumed yet.'
+              : 'queued — butler is resuming the cold target now; the brief enters its context at the target\'s next step boundary and is marked consumed only when that turn completes. NOT consumed yet.',
         }
       },
     }))
     // Raw session logs are the only place an assistant's FINAL answer exists in
-    // full: butler_report shows status/handover, and turn outlines are ~120-char
+    // full: butler_report shows status only, and turn outlines are ~120-char
     // previews. This tool returns the real text, untruncated by default.
     const sessionLogRoot = () => {
       const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim().length > 0
@@ -1308,7 +1339,7 @@ export async function apply(ctx, config) {
     const offReadReply = ctx.tools.register(defineTool({
       name: 'butler_read_reply',
       description: 'Read the FINAL assistant reply text of ANOTHER session from its raw session log. '
-        + 'Use this instead of turn outlines or handover summaries when you need the actual answer body: '
+        + 'Use this instead of turn outlines or a report summary when you need the actual answer body: '
         + 'butler_report only shows status, and a turn outline is a ~120-character preview. '
         + 'Returns the newest assistant message that contains TEXT; assistant messages that only call tools '
         + 'are skipped (the skip count is reported). The full text is returned UNTRUNCATED by default '
@@ -1734,8 +1765,9 @@ export async function apply(ctx, config) {
       description: 'Turn Agent Teams mode on or off for a ROOT session (a project lead or the user\'s session). '
         + 'Restricted to the registered butler session. Only root sessions accept this: subagent sessions are rejected '
         + 'by the Team service (TEAM_LEAD_REQUIRED) because Team mode belongs to the tree root. '
-        + 'A live session is switched in place. A cold session is resumed from persistence, switched, and released '
-        + 'immediately so it is not left awake or woken to perform work. '
+        + 'A live session is switched in place. A cold ROOT session is resumed from persistence, switched, and released '
+        + 'immediately so it is not left awake or woken to perform work. A cold SUBAGENT session is REFUSED with a hint: '
+        + 'waking it on its own would strip its team membership, and team mode belongs to the root anyway. '
         + 'The selection is durable and applies before the next step.',
       parameters: {
         targetSessionId: {
@@ -1780,6 +1812,9 @@ export async function apply(ctx, config) {
         }
         // Cold session: load it from persistence, switch, and release the
         // handle immediately so the resumed agent is never left awake.
+        await refuseIndependentSubagentWake({
+          sessionId: targetSessionId, operation: 'switch team mode for', signal: exec.signal, session: resolved.session,
+        })
         const handle = await ctx.agents.resume({ resumeSessionId: targetSessionId, signal: exec.signal })
         try {
           const previous = teams.isEnabled(handle.agent)
@@ -2132,7 +2167,9 @@ export async function apply(ctx, config) {
         + 'not stall on a manual click. Restricted to the registered butler session. Uses the official userQuestions '
         + 'service or a live waterfall delegated under the local owner\'s question-answer override. Call butler_answer_question WITHOUT `answer` first to LIST the pending '
         + 'questions (their callId, question ids, and option labels), then call it again with `answer` to settle them. '
-        + 'The answer must name EVERY question of that call exactly once. Answering consumes a user-authority action on '
+        + 'The answer must name EVERY question of that call exactly once. Only ORDINARY questions that were delegated to '
+        + 'the butler can be answered: approval and plan-review intents always stay in the UI and are refused here. '
+        + 'Answering consumes a user-authority action on '
         + 'the caller\'s behalf, so tell the user what you answered.',
       parameters: {
         targetSessionId: {
@@ -2375,7 +2412,9 @@ export async function apply(ctx, config) {
         + 'butler session. Nothing is deleted: the selected older span is replaced by ONE summary node, so the session '
         + 'keeps a durable summary of that work and the next request is smaller. '
         + 'Refused while the target is RUNNING (compaction needs an idle agent; interrupting a turn is never silent) and '
-        + 'refused for the calling session itself. Returns the measured token count BEFORE and AFTER, the tokens saved, '
+        + 'refused for the calling session itself. A cold ordinary or ROOT session is resumed (load only) for the operation '
+        + 'and released afterwards; a cold SUBAGENT is REFUSED (waking it on its own would strip its team membership). '
+        + 'Returns the measured token count BEFORE and AFTER, the tokens saved, '
         + 'and how many history items were shadowed — report those numbers to the user instead of guessing.',
       parameters: {
         targetSessionId: {
@@ -2436,6 +2475,11 @@ export async function apply(ctx, config) {
             const refusal = compactRefusal({ sessionId: targetSessionId, ownSessionId, hasCompactionService: false })
             throw new Error(refusal)
           }
+          // Compacting a cold subagent would wake it outside its root and strip
+          // its team membership; refuse instead of breaking the tree.
+          await refuseIndependentSubagentWake({
+            sessionId: targetSessionId, operation: 'compact', signal: exec.signal, session: resolved.session,
+          })
           resumedHandle = await ctx.agents.resume({ resumeSessionId: targetSessionId, signal: exec.signal })
           agent = resumedHandle.agent
           resumed = true
@@ -2536,7 +2580,8 @@ export async function apply(ctx, config) {
         + 'message does NOT fix it — because the preset binding for that live agent is stale. '
         + 'This tool disposes the live agent and resumes it from the SAME persisted log, which re-runs the preset '
         + 'mount. The full conversation is preserved; only an in-progress turn would be lost, so a RUNNING session '
-        + 'is refused unless `force: true` is passed. '
+        + 'is refused unless `force: true` is passed. A cold SUBAGENT is REFUSED (waking it on its own would strip its '
+        + 'team membership) — repair its root or ask the lead to re-dispatch instead. '
         + 'Use butler_report or a tool-set health alert to find degraded sessions.',
       parameters: {
         targetSessionId: {
@@ -2617,6 +2662,9 @@ export async function apply(ctx, config) {
             + 'the preset tree is waiting for before deciding.');
         }
         // Resume from the persisted log: this re-runs composeAgent → mountPreset.
+        await refuseIndependentSubagentWake({
+          sessionId: targetSessionId, operation: 'repair', signal: exec.signal, session: resolved.session,
+        })
         const handle = await ctx.agents.resume({ resumeSessionId: targetSessionId, signal: exec.signal })
         const agent = handle.agent
         const missingAfter = missingOf(agent) ?? []
@@ -2813,7 +2861,10 @@ export async function apply(ctx, config) {
         + 'revision, then pass that exact id internally (ref revision is always the current live revision, never guessed). '
         + 'A missing goal on get returns exists:false; create on an existing non-complete goal propagates GOAL_ALREADY_EXISTS; '
         + 'actions on a session without a goal propagate GOAL_NOT_FOUND. A cold target is refused — call butler_send to wake '
-        + 'it first; this tool never auto-resumes a session. For block, blockedReason defaults to '
+        + 'it first; this tool never auto-resumes a session. In goal mode an automatic failure stop is recovered by '
+        + 'action "resume" on the live target — that IS the recovery path; do not send another "继续" instead. '
+        + 'For a subagent target, control its ROOT\'s goal instead (a subagent cold-wake on its own loses team membership). '
+        + 'For block, blockedReason defaults to '
         + '{ code: "blocked-by-butler", message: "Blocked by the registered butler" }; a caller-provided code must be lower-kebab-case.',
       parameters: {
         targetSessionId: {
@@ -2899,7 +2950,10 @@ export async function apply(ctx, config) {
         const targetSessionId = resolved.sessionId
         const target = resolved.liveAgent ?? ctx.agents.get(targetSessionId)
         if (target === undefined) {
-          throw new Error(`target session ${targetSessionId} is not live; wake it first with butler_send (butler_goal never resumes a cold session)`)
+          const subagentHint = isSubagentSessionHeader(resolved.session?.header)
+            ? ' This is a SUBAGENT session: warm its ROOT instead and control the root\'s goal (a subagent cold-wake on its own loses team membership).'
+            : ''
+          throw new Error(`target session ${targetSessionId} is not live; wake it first with butler_send (butler_goal never resumes a cold session).${subagentHint}`)
         }
         const actorSessionId = exec.agent?.session.id ?? 'unknown'
         const prefixCode = (error) => {
@@ -3061,8 +3115,15 @@ export async function apply(ctx, config) {
     const registry = domain.global.get()
     for (const agent of ctx.agents.list()) {
       try {
-        if (butlerToolAllowed(agent, registry)) showButlerTools(agent)
-        else hideButlerTools(agent)
+        // Tools and the role section travel together: a non-butler must not
+        // keep receiving the butler role prompt after /butler moves the role.
+        if (butlerToolAllowed(agent, registry)) {
+          showButlerTools(agent)
+          registerRole(agent)
+        } else {
+          hideButlerTools(agent)
+          unregisterRole(agent)
+        }
       } catch (error) {
         ctx.logger.warn('butler: tool visibility sync failed for %s: %o', agent?.session?.id, error)
       }
@@ -3159,6 +3220,11 @@ export async function apply(ctx, config) {
   // `start` frame (published BEFORE the first chunk) and cleared on any chunk
   // or at turn end. A request that produced a chunk is SLOW, never stuck.
   const inflight = new Map()
+  // Stuck alerts already raised for a session's current turn. This map lives
+  // OUTSIDE the per-request `inflight` window: every step opens its own window
+  // (and every host retry re-opens one), so a per-window flag let a single turn
+  // with 10 slow steps alert 10+ times. Cleared when that session is disposed.
+  const stuckAlertedTurns = new Map()
 
   /**
    * Observe durable model-error evidence that does not pass through
@@ -3257,6 +3323,7 @@ export async function apply(ctx, config) {
       inspectBriefTurnEvent(session, event)
     }, { global: true }))
     offs.push(ctx.on('session/disposed', (session) => {
+      stuckAlertedTurns.delete(session.id)
       void requeueDelivered(session.id, 'session was disposed while delivered briefs were unconsumed')
         .catch(error => ctx.logger.warn('butler: could not requeue briefs after session dispose %s: %o', session.id, error))
     }, { global: true }))
@@ -3266,13 +3333,10 @@ export async function apply(ctx, config) {
       } catch (error) {
         ctx.logger.warn('butler: could not scan existing question calls for %s: %o', agent.session.id, error)
       }
-      void provisionSessionFiles(agent)
     }
     offs.push(ctx.on('agent/created', ({ agent }) => {
       try { scanPendingQuestionEvents(agent.session, agent.session.snapshotEvents()) }
       catch (error) { ctx.logger.warn('butler: could not scan resumed questions for %s: %o', agent.session.id, error) }
-      // Every root session gets its fixed handover file as soon as it exists.
-      void provisionSessionFiles(agent)
     }, { global: true }))
     offs.push(ctx.on('agent/request-error', (payload, next) => {
       const entry = healthOf(payload.agent.session.id)
@@ -3289,8 +3353,8 @@ export async function apply(ctx, config) {
       // Attribute the failure to the route actually used for THIS request.
       const route = entry.lastRoute || formatRoute(payload.agent.options)
       persistHealth(payload.agent.session.id)
-      // The host already retried (5 attempts, ~60s); reaching the threshold
-      // means it is about to give up, so this one is worth the user's time.
+      // The host retries a failed attempt internally; consecutive errors reaching
+      // the threshold means it keeps failing, so this one is worth the user's time.
       // This threshold alarm stays as the "still failing mid-turn" backstop;
       // the interrupted-turn alarm in `agent/turn-stopping` covers the single
       // error that already ended a turn.
@@ -3320,7 +3384,8 @@ export async function apply(ctx, config) {
         // request up to 5 times and each retry opens a fresh `start` window, so
         // a per-attempt flag would let one bad turn alert five times.
         const previous = inflight.get(sessionId)
-        const alertedThisTurn = previous !== undefined && previous.turn === frame.turn && previous.alerted
+        const alertedThisTurn = (previous !== undefined && previous.turn === frame.turn && previous.alerted)
+          || stuckAlertAlreadyRaised(stuckAlertedTurns, sessionId, frame.turn)
         inflight.set(sessionId, {
           startedAt: Date.now(), alerted: Boolean(alertedThisTurn), chunked: false, turn: frame.turn, step: frame.step,
         })
@@ -3575,6 +3640,52 @@ export async function apply(ctx, config) {
           await outbox.update(key, current => current.status === 'pending'
             ? { ...current, attempts: (current.attempts || 0) + 1 } : current)
           if (outbox.get(key)?.status !== 'pending') continue
+          // A cold SUBAGENT must never be resumed on its own: without its root
+          // it has no resident activation, so team tools fail with "agent has
+          // no active runtime owner" and the lead cannot address it. Deliver
+          // through the root's subagent tree instead (restores membership).
+          const deliveryLabel = message.kind === 'alert' ? 'Butler alert' : 'Butler brief'
+          const deliveryPrefix = `[${deliveryLabel} #${message.id.slice(0, 8)}] `
+          const deliveryWatch = message.kind === 'brief'
+            && message.fromSessionId === domain.global.get().butlerSessionId
+          const deliverySignal = new AbortController().signal
+          const picture = await coldWakePicture(message.targetSessionId, deliverySignal)
+          if (picture.isSubagent) {
+            if (deliveryWatch) await armWatch(message)
+            try {
+              const routed = await deliverColdSubagentBrief(message, { prefix: deliveryPrefix, signal: deliverySignal })
+              await outbox.update(key, current => ({
+                ...current,
+                status: 'delivered',
+                deliveredAt: Date.now(),
+                attempts: 0,
+              }))
+              if (routed?.goalHint !== undefined) {
+                void queueToButler(message.targetSessionId,
+                  `[butler route note] brief ${message.id.slice(0, 8)} was delivered to subagent ${message.targetSessionId} `
+                  + `through its root ${routed.rootSessionId}`
+                  + `${routed.rootWasCold ? ' (the root was cold and was woken for this)' : ''}. `
+                  + routed.goalHint)
+              }
+            } catch (error) {
+              if (deliveryWatch) await disarmWatch(message.id)
+              const refused = error?.code === 'SUBAGENT_COLD_WAKE_REFUSED'
+              const attempts = Number(outbox.get(key)?.attempts) || 0
+              if (refused || attempts >= MAX_ATTEMPTS) {
+                await outbox.update(key, row => row.status === 'pending' ? {
+                  ...row,
+                  status: 'failed',
+                  failureReason: refused ? 'subagent cold wake refused' : 'subagent brief delivery failed',
+                  failureDetail: String(error?.message ?? error).slice(0, 600),
+                } : row).catch(() => {})
+                void queueToButler(message.targetSessionId,
+                  `[butler delivery failed] brief ${message.id.slice(0, 8)} to ${message.targetSessionId}: `
+                  + String(error?.message ?? error).slice(0, 600))
+              }
+              // Otherwise leave it pending: the next pass retries.
+            }
+            continue
+          }
           const presets = ctx.get('agentPresets')
           handle = await ctx.agents.resume({
             resumeSessionId: message.targetSessionId,
@@ -3673,21 +3784,29 @@ export async function apply(ctx, config) {
 
     // Stuck request scan: a model request that opened (assistant-stream `start`)
     // and still has produced NO token beyond the threshold. Any chunk clears the
-    // window, so a long thinking phase can never be mistaken for a hang. One
-    // alert per request; the flag is cleared when the request ends.
+    // window, so a long thinking phase can never be mistaken for a hang.
+    // ONE alert per (session, turn): the turn-keyed map survives step boundaries
+    // and host retries, and the entry is written only after the alert is queued.
     for (const [sessionId, stuck] of inflight) {
       if (!firstTokenStuckDue(stuck, now, config.firstTokenTimeoutMs)) continue
+      const turn = stuck.turn
+      if (stuckAlertAlreadyRaised(stuckAlertedTurns, sessionId, turn)) {
+        stuck.alerted = true
+        continue
+      }
       if (!domain.global.get().butlerSessionId) break
       stuck.alerted = true
       const agent = ctx.agents.get(sessionId)
-      queueToButler(sessionId, formatStuckAlert({
+      await queueToButler(sessionId, formatStuckAlert({
         sessionId,
         route: health.get(sessionId)?.lastRoute || (agent ? formatRoute(agent.options) : ''),
-        turn: stuck.turn,
+        turn,
         step: stuck.step,
         startedAt: stuck.startedAt,
         now,
+        thresholdMs: config.firstTokenTimeoutMs,
       }) + (agent ? `\n工作区：${cwdOf(agent.session) || 'unknown'}` : ''))
+      if (turn !== undefined) stuckAlertedTurns.set(sessionId, turn)
     }
 
     // Stall REMINDER (not an order): a running session whose CURRENT turn has
@@ -3709,7 +3828,7 @@ export async function apply(ctx, config) {
         `Long-turn notice (not an order): session ${agent.session.id} `
         + `(workspace ${cwdOf(agent.session) || 'unknown'}) has been in its current turn for `
         + `${runningMinutes} minutes without finishing a turn. Long turns are often legitimate. `
-        + 'Check for progress indicators before reacting: recent tool calls, new events, or advancing project steps. '
+        + 'Check for progress indicators before reacting: recent tool calls, new events, or advancing work. '
         + 'Only if you see repeated failures or no progress at all should you consider a corrective brief — '
         + 'and state plainly to the user what evidence you saw. '
         + 'Do NOT ask the target session to stop working or end its turn merely because time passed.')
@@ -3774,6 +3893,93 @@ export async function apply(ctx, config) {
       void checkMemoryPressure().catch(error =>
         ctx.logger.warn('butler: memory check failed: %o', error))
     }, config.memoryWatchIntervalMs))
+  }
+
+  // ---- Desktop crash-report watcher ----
+  // DSH Desktop writes crash-<time>-<source>.log when the renderer/host dies
+  // (lib/main.js). This plugin runs in the Host and cannot see renderer memory
+  // or exit codes, but it can surface each new report to the butler with the
+  // host-side context a post-mortem needs. One report is queued per file.
+  const desktopCrashLogDir = () => {
+    if (typeof process.env.DSH_DESKTOP_LOGS_DIR === 'string' && process.env.DSH_DESKTOP_LOGS_DIR.trim().length > 0) {
+      return process.env.DSH_DESKTOP_LOGS_DIR.trim()
+    }
+    if (process.platform === 'win32') {
+      const base = process.env.APPDATA || path.join(homedir(), 'AppData', 'Roaming')
+      return path.join(base, '@deepseek-ai', 'dsh-desktop', 'logs')
+    }
+    if (process.platform === 'darwin') {
+      return path.join(homedir(), 'Library', 'Application Support', '@deepseek-ai', 'dsh-desktop', 'logs')
+    }
+    const base = process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config')
+    return path.join(base, '@deepseek-ai', 'dsh-desktop', 'logs')
+  }
+  const crashReportName = /^crash-\d{4}-\d{2}-\d{2}T[\d-]+Z-(?:host|web-boot|renderer|main)\.log$/
+  const crashReportsSeen = new Set()
+  const largestSessionLogs = async (limit = 5) => {
+    const root = path.join(
+      typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim().length > 0
+        ? process.env.DSH_HOME.trim()
+        : path.join(homedir(), '.dsh'),
+      'sessions',
+    )
+    const found = []
+    let workspaces
+    try { workspaces = await readdir(root, { withFileTypes: true }) } catch { return found }
+    for (const workspace of workspaces) {
+      if (!workspace.isDirectory()) continue
+      let sessions
+      try { sessions = await readdir(path.join(root, workspace.name), { withFileTypes: true }) } catch { continue }
+      for (const session of sessions) {
+        if (!session.isDirectory()) continue
+        try {
+          const info = await stat(path.join(root, workspace.name, session.name, SESSION_LOG_FILE))
+          if (info.isFile()) found.push({ id: session.name, bytes: info.size })
+        } catch { /* no log for this session */ }
+      }
+    }
+    found.sort((a, b) => b.bytes - a.bytes)
+    return found.slice(0, limit).map(item => ({ id: item.id, mb: Number((item.bytes / (1024 * 1024)).toFixed(1)) }))
+  }
+  const scanDesktopCrashReports = async () => {
+    const dir = desktopCrashLogDir()
+    let names
+    try { names = await readdir(dir) } catch { return }
+    const now = Date.now()
+    const fresh = []
+    for (const name of names) {
+      if (!crashReportName.test(name) || crashReportsSeen.has(name)) continue
+      crashReportsSeen.add(name)
+      try {
+        const info = await stat(path.join(dir, name))
+        if (info.isFile() && info.mtimeMs >= now - config.crashWatchLookbackMs) fresh.push({ name, mtimeMs: info.mtimeMs })
+      } catch { /* vanished; ignore */ }
+    }
+    if (fresh.length === 0) return
+    fresh.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    const sessions = await largestSessionLogs()
+    const host = {
+      freeMb: Math.round(freemem() / (1024 * 1024)),
+      totalGb: Number((totalmem() / (1024 * 1024 * 1024)).toFixed(1)),
+    }
+    for (const item of fresh) {
+      let report
+      try { report = parseCrashReport(await readFile(path.join(dir, item.name), 'utf8')) } catch { continue }
+      if (report === undefined) continue
+      ctx.logger.warn('butler: desktop crash report detected: %s (%s)', item.name, report.errorLine ?? 'unparsed')
+      await queueToButler('butler:crash-watch',
+        formatCrashReportNotice({ report, fileName: item.name, host, sessions }))
+    }
+  }
+  if (config.crashWatch) {
+    ctx.effect(() => ctx.timer.interval(() => {
+      void scanDesktopCrashReports().catch(error =>
+        ctx.logger.warn('butler: crash-report scan failed: %o', error))
+    }, config.crashWatchIntervalMs))
+    // First scan immediately: after a restart this catches the crash that
+    // happened just before this host started (within crashWatchLookbackMs).
+    void scanDesktopCrashReports().catch(error =>
+      ctx.logger.warn('butler: crash-report scan failed: %o', error))
   }
 
   // Warmed-session lifecycle: the handles are retained so those sessions stay
@@ -3875,15 +4081,18 @@ export async function apply(ctx, config) {
             attempts: 0,
           })
           const live = resolvedTarget.liveAgent !== undefined
+          const coldSubagent = !live && isSubagentSessionHeader(resolvedTarget.session?.header)
           return {
             kind: 'success',
             text: `Notice ${id.slice(0, 8)} queued for ${targetSessionId}`
               + (requestedTargetSessionId === targetSessionId ? '' : ` (resolved from ${requestedTargetSessionId})`)
-              + ` — NOT consumed yet (${live ? 'live: enters its context at its next step boundary' : 'cold: butler is resuming the target now'}).`,
+              + ` — NOT consumed yet (${live
+                ? 'live: enters its context at its next step boundary'
+                : coldSubagent
+                  ? 'cold subagent: delivered through its root\'s subagent tree (team membership preserved)'
+                  : 'cold: butler is resuming the target now'}).`,
           }
         }
-        const previous = domain.global.get()
-        const previousButler = previous.butlerSessionId || ''
         const now = Date.now()
         await domain.global.set({ butlerSessionId: agent.session.id, registeredAt: now })
          // Cards can predate the /butler registration. Reconcile all live logs
@@ -3891,40 +4100,17 @@ export async function apply(ctx, config) {
          scanAllLiveQuestions()
         registerRole(agent)
         syncButlerToolVisibility()
-        // Tell the displaced butler why it lost the tools, so it does not sit
-        // there wondering (its next butler_* call would just be denied).
-        if (previousButler && previousButler !== agent.session.id) {
-          const id = randomUUID()
-          await outbox.put(id, {
-            id,
-            targetSessionId: previousButler,
-            fromSessionId: agent.session.id,
-            text: `[Butler handover] The user made another session the Super Butler `
-              + `(${agent.session.id}) at ${new Date(now).toISOString()}. This session is no longer the butler, `
-              + 'so butler_report/send/models/set_model will be denied by the guard from now on. '
-              + 'Do not call them and do not re-register: only the user can change the registration with /butler. '
-              + 'Continue any ordinary work you were doing.',
-            kind: 'brief',
-            createdAt: now,
-            status: 'pending',
-            attempts: 0,
-          }).catch(error => ctx.logger.warn('butler: handover notice failed: %o', error))
-        }
         agent.steer(createUserMessage({
           content: [{ type: 'text', text: 'The user has registered this session as the Super Butler via /butler. '
             + 'Call butler_report and greet me with a concise global progress summary in my language. '
-            + 'As the Super Butler you are my single entry point: I only talk to you. You plan projects yourself '
-            + '(project_plan_write), dispatch leads directly with the subagent tool or butler_send, track and verify '
-            + 'progress against evidence, correct drift, and alert me when projects stall or models fail. '
-            + 'Never ask me to run plan commands or manage sessions myself.' }],
+            + 'As the Super Butler you are my single entry point: I only talk to you. Dispatch leads directly with '
+            + 'the subagent tool or butler_send, track and verify progress against evidence, correct drift, and alert '
+            + 'me when projects stall or models fail. Never ask me to run commands or manage sessions myself.' }],
           source: { kind: 'user' },
         }))
         return {
           kind: 'success',
-          text: 'This session is now the Super Butler (user-authorized registration).'
-            + (previousButler && previousButler !== agent.session.id
-              ? ` Previous butler ${previousButler} was notified that it no longer holds the role.`
-              : ''),
+          text: 'This session is now the Super Butler (user-authorized registration).',
         }
       },
     })
